@@ -183,6 +183,7 @@ Apply the code-to-flowchart structure and path rules in [references/flowchart-co
 - Use parallelograms for C stdio and C++ iostream operations.
 - Use diamonds for `if`, conditional loops, and `switch`.
 - Keep `for (;;)` and equivalent infinite loops free of a false/no exit edge.
+- 对含 `continue` 或 `break` 的 C/C++ 三段式 `for`，优先显式展开初始化、条件和更新节点；按[for 跳转绘制规则](references/flowchart-conventions.md#for-中的-continuebreak-绘制规则)分别连接更新前合流与循环后合流，不把 continue 直接连回条件或把 break 默认连到 End。
 - Remove a top-level trailing `break` from each switch case instead of drawing a break box.
 - Merge equivalent empty switch cases into a single "No test call" or equivalent branch.
 - Add an explicit `no match` route when a switch has no `default` case.
