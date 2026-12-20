@@ -61,7 +61,7 @@ class ControlFlowTests(unittest.TestCase):
         self.assertNotIn("i++", labels)
         back_edges = [e for e in graph.edges if e.backward]
         self.assertEqual(len(back_edges), 2)
-        self.assertEqual({graph.node(e.target).label for e in back_edges}, {"p"})
+        self.assertEqual({graph.node(e.target).label for e in back_edges}, {"for (p)"})
         self.assertEqual(len(traces(graph)), 3)
 
     def test_infinite_loop_has_no_implicit_exit(self):
@@ -134,6 +134,14 @@ class ControlFlowTests(unittest.TestCase):
         self.assertCountEqual([edge.label.split(" ", 1)[1] for edge in incoming], ["no break", "no"])
         self.assertTrue(all(node.label for node in graph.nodes))
         self.assertEqual(len(traces(graph)), 4)
+        for edge in graph.edges:
+            source = graph.node(edge.source)
+            target = graph.node(edge.target)
+            if edge.backward or flow.side_routed_edge(graph, edge):
+                continue
+            gap = target.y - source.y - source.h
+            self.assertGreaterEqual(gap, 40)
+            self.assertLessEqual(gap, 55)
         self.assertEqual({flow.edge_points(graph, edge)[-1] for edge in incoming},
                          {(result.x, result.y), (result.x + result.w / 2, result.y + result.h / 2)})
 
@@ -179,7 +187,9 @@ class ControlFlowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "conditional.c"
             source.write_text("void a(){\n#if MODE\nrun();\n#endif\n}\nvoid b(){run();}\n", encoding="utf-8")
-            a, b = flow.parse_source(source)
+            with self.assertRaisesRegex(ValueError, "unsupported preprocessor"):
+                flow.parse_source(source)
+            a, b = flow.parse_source(source, allow_partial=True)
             self.assertEqual(a.conditional_lines, [2])
             self.assertEqual(b.conditional_lines, [])
 

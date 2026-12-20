@@ -15,6 +15,7 @@ Companion scripts (in the same directory):
 from __future__ import annotations
 
 import argparse
+import ast
 import html
 import json
 import math
@@ -130,7 +131,7 @@ class Statement:
     else_body: list["Statement"] = field(default_factory=list)
     cases: list[tuple[str, list["Statement"]]] = field(default_factory=list)
     line: int = 0
-    for_parts: tuple[str, str, str] | None = None
+    for_clauses: tuple[str, str, str] | None = None
 
 
 @dataclass
@@ -164,6 +165,7 @@ class Edge:
     backward: bool = False
     route_side: int = 0
     route_lane: int = 0
+    end_join: bool = False
 
 
 @dataclass
@@ -456,7 +458,7 @@ class CParser:
                     update = header.tokens[header.i:]
                     parts = (compact_tokens(init), compact_tokens(condition), compact_tokens(update))
         body = to_body(self.parse_statement())
-        return Statement(kind, label=f"{kind} ({cond})", body=body, line=line, for_parts=parts)
+        return Statement(kind, label=f"{kind} ({cond})", body=body, line=line, for_clauses=parts)
 
     def parse_do_while(self) -> Statement:
         line = self.current().line
@@ -801,6 +803,7 @@ class FlowGraph:
         self.functions: list[FunctionFlow] = []
         self.counter = 0
         self.edge_counter = 0
+        self.joined = False
         self.max_y = 0.0
 
     def add_node(self, kind: str, label: str, x: float, y: float, function: str = "") -> str:
@@ -840,6 +843,8 @@ class FlowGraph:
 
 
 def size_for(kind: str, label: str) -> tuple[float, float]:
+    if kind == "merge":
+        return 2, 2
     lines = node_label_lines(kind, label)
     width = max(130, 8 * max((len(line) for line in lines), default=8) + 34)
     if kind in {"decision", "switch"}:
@@ -893,8 +898,8 @@ def single_jump_statement(statements: list[Statement]) -> Statement | None:
 
 def loop_condition_value(stmt: Statement) -> bool | None:
     """只判断显式常量，宏和其他表达式仍由源码审查确认。"""
-    if stmt.for_parts is not None:
-        condition = stmt.for_parts[1]
+    if stmt.for_clauses is not None:
+        condition = stmt.for_clauses[1]
         if not condition:
             return True
     elif stmt.kind in {"while", "do_while"}:
@@ -906,6 +911,11 @@ def loop_condition_value(stmt: Statement) -> bool | None:
     if condition in {"0", "false"}:
         return False
     return None
+
+
+def is_infinite_loop(label: str) -> bool:
+    compact = re.sub(r"\s+", "", label).lower()
+    return compact in {"for(;;)", "for(1)", "for(true)", "while(1)", "while(true)"}
 
 
 def without_trailing_break(statements: list[Statement]) -> tuple[list[Statement], bool]:
@@ -925,6 +935,17 @@ class FlowBuilder:
         self.end_id = end_id
         self.function = function
         self.detail_level = detail_level
+        self.labels: dict[str, str] = {}
+        self.gotos: list[tuple[str, str]] = []
+
+    def resolve_gotos(self) -> None:
+        """函数建图后统一解析跳转，覆盖向前、向后和跨块的标签引用。"""
+        for source_id, name in self.gotos:
+            if name not in self.labels:
+                raise ValueError(f"Unknown goto label: {name} in {self.function}")
+            target_id = self.labels[name]
+            backward = self.g.node(target_id).y <= self.g.node(source_id).y
+            self.g.add_edge(source_id, target_id, "goto", backward=backward)
 
     def next_y_after(self, node_id: str) -> float:
         node = self.g.node(node_id)
@@ -941,26 +962,28 @@ class FlowBuilder:
         carried: list[ExitRef] = [ref for ref in incoming if ref.kind != "normal"]
         cur_y = y
         for stmt in statements:
-            # 终止路径后不能凭空恢复顺序流；标签仍可能从其他位置跳入。
             if not normal and not any(item.kind == "label" for item in statement_iter([stmt])):
                 continue
-            if stmt.kind == "label":
-                matched: list[ExitRef] = []
-                remaining: list[ExitRef] = []
-                for ref in carried:
-                    if ref.kind == f"goto:{stmt.label}":
-                        matched.append(ExitRef(ref.node_id, "goto"))
-                    else:
-                        remaining.append(ref)
-                carried = remaining
-                normal = normal + matched
-            # 多个正常出口直接连接下一条实际语句，不插入空白合流节点。
+            if self.g.joined and len(normal) > 1:
+                normal, cur_y = self.merge_normal_exits(normal, x, cur_y)
             exits, cur_y = self.build_statement(stmt, normal, x, cur_y)
             normal = [e for e in exits if e.kind == "normal"]
             carried.extend(e for e in exits if e.kind != "normal")
             if not normal:
                 cur_y += self.Y_GAP / 2
         return normal + carried, cur_y
+
+    def merge_normal_exits(
+        self, incoming: list[ExitRef], x: float, y: float
+    ) -> tuple[list[ExitRef], float]:
+        """Merge branch fall-throughs before resuming the dominant spine."""
+        source_bottom = max(
+            self.g.node(ref.node_id).y + self.g.node(ref.node_id).h for ref in incoming
+        )
+        merge_y = max(y - 55, source_bottom + 25)
+        merge = self.g.add_node("merge", "", x, merge_y, self.function)
+        self.g.connect(incoming, merge)
+        return [ExitRef(merge)], max(y, merge_y + 45)
 
     def build_statement(
         self, stmt: Statement, incoming: list[ExitRef], x: float, y: float
@@ -992,9 +1015,13 @@ class FlowBuilder:
             node = self.g.add_node("goto", stmt.label, x, y, self.function)
             self.g.connect(incoming, node)
             target = goto_target(stmt.label)
+            self.gotos.append((node, target))
             return [ExitRef(node, kind=f"goto:{target}" if target else "goto")], self.next_y_after(node)
         if stmt.kind == "label":
+            if stmt.label in self.labels:
+                raise ValueError(f"Duplicate label: {stmt.label} in {self.function}")
             node = self.g.add_node("label", f"{stmt.label}:", x, y, self.function)
+            self.labels[stmt.label] = node
             self.g.connect(incoming, node)
             return [ExitRef(node)], self.next_y_after(node)
         if stmt.kind in {"break", "continue"}:
@@ -1025,10 +1052,11 @@ class FlowBuilder:
         if simple_then_jump is not None and not stmt.else_body:
             normal_label = "no"
             jump_label = f"yes {simple_then_jump.kind}"
+            branch_y = y + self.Y_GAP if self.g.joined else self.next_y_after(cond)
             return [
                 ExitRef(cond, normal_label),
                 ExitRef(cond, jump_label, kind=simple_then_jump.kind),
-            ], self.next_y_after(cond)
+            ], branch_y
         if simple_then_jump is not None and stmt.else_body and simple_else_jump is None:
             branch_y = self.next_y_after(cond)
             else_exits, else_y = self.build_sequence(
@@ -1050,7 +1078,7 @@ class FlowBuilder:
             return [ExitRef(cond, "yes")] + else_exits, max(else_y, branch_y) + 20
         # 普通单分支沿主轴布置，双分支并排。
         then_x = x - self.X_GAP / 2 if stmt.else_body else x
-        if not stmt.else_body and stmt.body and stmt.body[-1].kind in {"goto", "return", "throw", "terminate"}:
+        if not self.g.joined and not stmt.else_body and stmt.body and stmt.body[-1].kind in {"goto", "return", "throw", "terminate"}:
             # 提前退出放到侧面，让正常的 no 路径沿主轴向下。
             if x < self.g.node(self.end_id).x:
                 then_x = x - self.X_GAP
@@ -1086,20 +1114,19 @@ class FlowBuilder:
         condition = stmt.label
         update = ""
         constant = loop_condition_value(stmt)
-        if stmt.for_parts is not None:
+        if stmt.for_clauses is not None:
             # 概览模式仅压缩没有跳转的循环头，不按循环嵌套深度猜测业务含义。
             expand = self.detail_level != "overview" or constant is not None
             if not expand:
                 expand = any(s.kind in {"break", "continue"} for s in statement_iter(stmt.body))
             if expand:
-                init, condition, update = stmt.for_parts
+                init, condition, update = stmt.for_clauses
                 if init:
                     start = self.g.add_node("expr", init, x, y, self.function)
                     self.g.connect(incoming, start)
                     incoming = [ExitRef(start)]
                     y = self.next_y_after(start)
-                if not condition:
-                    condition = "for (;;)"
+                condition = f"for ({condition})" if condition else "for (;;)"
 
         cond = self.g.add_node("decision", condition, x, y, self.function)
         self.g.connect(incoming, cond)
@@ -1120,6 +1147,8 @@ class FlowBuilder:
                 after_loop.append(ref)
 
         # 正常路径和 continue 共用一次更新；break 只与循环出口合流。
+        if self.g.joined and len(loop_sources) > 1:
+            loop_sources, body_y = self.merge_normal_exits(loop_sources, x, body_y)
         if loop_sources and update:
             step = self.g.add_node("expr", update, x, body_y, self.function)
             self.g.connect(loop_sources, step)
@@ -1135,9 +1164,14 @@ class FlowBuilder:
     def build_do_while(
         self, stmt: Statement, incoming: list[ExitRef], x: float, y: float
     ) -> tuple[list[ExitRef], float]:
-        do_node = self.g.add_node("expr", "do", x, y, self.function)
+        if self.g.joined:
+            do_node = self.g.add_node("merge", "", x, y, self.function)
+            body_start = y + 40
+        else:
+            do_node = self.g.add_node("expr", "do", x, y, self.function)
+            body_start = self.next_y_after(do_node)
         self.g.connect(incoming, do_node)
-        body_exits, body_y = self.build_sequence(stmt.body, [ExitRef(do_node)], x, self.next_y_after(do_node))
+        body_exits, body_y = self.build_sequence(stmt.body, [ExitRef(do_node)], x, body_start)
         after_loop = []
         loop_sources = []
         for ref in body_exits:
@@ -1151,6 +1185,8 @@ class FlowBuilder:
         # 所有路径都已退出时，尾部判断不可达，不应再生成回边。
         if not loop_sources:
             return after_loop, body_y
+        if self.g.joined and len(loop_sources) > 1:
+            loop_sources, body_y = self.merge_normal_exits(loop_sources, x, body_y)
         cond = self.g.add_node("decision", stmt.label, x, body_y, self.function)
         self.g.connect(loop_sources, cond)
         constant = loop_condition_value(stmt)
@@ -1254,8 +1290,181 @@ def cond_y_after(node: Node) -> float:
     return node.y + node.h + FlowBuilder.Y_GAP
 
 
-def parse_source(path: Path) -> list[Function]:
+def evaluate_preprocessor_condition(expression: str, known_macros: dict[str, bool]) -> bool:
+    expression = re.sub(r"/\*.*?\*/|//.*", "", expression).strip()
+    macro_references: dict[str, str] = {}
+
+    def replace_defined(match: re.Match[str]) -> str:
+        name = match.group(1) or match.group(2)
+        reference = f"_macro_{len(macro_references)}"
+        macro_references[reference] = name
+        return reference
+
+    expression = re.sub(
+        r"\bdefined\s*(?:\(\s*([A-Za-z_]\w*)\s*\)|\s+([A-Za-z_]\w*))",
+        replace_defined,
+        expression,
+    )
+    expression = expression.replace("&&", " and ").replace("||", " or ")
+    expression = re.sub(r"!(?!=)", " not ", expression).strip()
+    try:
+        parsed = ast.parse(expression, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"unsupported preprocessor condition: {expression}") from exc
+
+    def value(node: ast.AST) -> bool:
+        if isinstance(node, ast.Constant) and isinstance(node.value, (bool, int)):
+            return bool(node.value)
+        if isinstance(node, ast.Name) and node.id in macro_references:
+            name = macro_references[node.id]
+            if name not in known_macros:
+                raise ValueError(f"macro {name} has unknown definition status")
+            return known_macros[name]
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return not value(node.operand)
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+            return all(value(item) for item in node.values)
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+            return any(value(item) for item in node.values)
+        raise ValueError(f"unsupported preprocessor condition: {expression}")
+
+    return value(parsed.body)
+
+
+def visible_preprocessor_text(line: str, in_block_comment: bool) -> tuple[str, bool]:
+    visible: list[str] = []
+    quote = ""
+    escaped = False
+    index = 0
+    while index < len(line):
+        if in_block_comment:
+            if line.startswith("*/", index):
+                in_block_comment = False
+                index += 2
+            else:
+                index += 1
+            continue
+        char = line[index]
+        if quote:
+            visible.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = ""
+            index += 1
+            continue
+        if line.startswith("//", index):
+            break
+        if line.startswith("/*", index):
+            in_block_comment = True
+            index += 2
+            continue
+        visible.append(char)
+        if char in {'"', "'"}:
+            quote = char
+        index += 1
+    return "".join(visible), in_block_comment
+
+
+def select_preprocessor_branches(
+    code: str, defined_macros: set[str] | None = None, undefined_macros: set[str] | None = None
+) -> str:
+    known_macros = {name: True for name in defined_macros or set()}
+    known_macros.update({name: False for name in undefined_macros or set()})
+    frames: list[dict[str, bool]] = []
+    lines = code.splitlines(keepends=True)
+    selected: list[str] = []
+    index = 0
+    in_block_comment = False
+    while index < len(lines):
+        line_number = index + 1
+        line = lines[index]
+        visible_line, in_block_comment = visible_preprocessor_text(line, in_block_comment)
+        if not visible_line.lstrip().startswith("#"):
+            if not frames or frames[-1]["active"]:
+                selected.append(line)
+            else:
+                selected.append("\n")
+            index += 1
+            continue
+
+        directive = visible_line.strip()
+        selected.append("\n")
+        index += 1
+        while directive.endswith("\\") and index < len(lines):
+            continuation, in_block_comment = visible_preprocessor_text(lines[index], in_block_comment)
+            directive = directive[:-1] + continuation.strip()
+            selected.append("\n")
+            index += 1
+        match = re.match(r"#\s*(\w+)\b(.*)", directive)
+        if match is None:
+            continue
+        command, argument = match.group(1), match.group(2).strip()
+        active = not frames or frames[-1]["active"]
+        try:
+            if command in {"if", "ifdef", "ifndef"}:
+                parent_active = active
+                if not parent_active:
+                    branch_active = False
+                elif command == "if":
+                    branch_active = evaluate_preprocessor_condition(argument, known_macros)
+                else:
+                    if not re.fullmatch(r"[A-Za-z_]\w*", argument):
+                        raise ValueError(f"invalid #{command} macro name: {argument}")
+                    if argument not in known_macros:
+                        raise ValueError(f"macro {argument} has unknown definition status")
+                    branch_active = known_macros[argument] == (command == "ifdef")
+                frames.append({
+                    "parent_active": parent_active,
+                    "active": branch_active,
+                    "branch_taken": branch_active,
+                    "saw_else": False,
+                })
+            elif command == "elif":
+                if not frames or frames[-1]["saw_else"]:
+                    raise ValueError("unexpected #elif")
+                frame = frames[-1]
+                if frame["parent_active"] and not frame["branch_taken"]:
+                    frame["active"] = evaluate_preprocessor_condition(argument, known_macros)
+                else:
+                    frame["active"] = False
+                frame["branch_taken"] = frame["branch_taken"] or frame["active"]
+            elif command == "else":
+                if not frames or frames[-1]["saw_else"]:
+                    raise ValueError("unexpected #else")
+                frame = frames[-1]
+                frame["active"] = frame["parent_active"] and not frame["branch_taken"]
+                frame["branch_taken"] = True
+                frame["saw_else"] = True
+            elif command == "endif":
+                if not frames:
+                    raise ValueError("unexpected #endif")
+                frames.pop()
+            elif active and command in {"define", "undef"}:
+                name = re.match(r"([A-Za-z_]\w*)", argument)
+                if name:
+                    known_macros[name.group(1)] = command == "define"
+        except ValueError as exc:
+            raise ValueError(f"line {line_number}: {exc}; provide --define/--undef or preprocessed source") from exc
+
+    if frames:
+        raise ValueError("unterminated preprocessor conditional; provide preprocessed source")
+    return "".join(selected)
+
+
+def parse_source(
+    path: Path, defined_macros: set[str] | None = None, undefined_macros: set[str] | None = None,
+    *, allow_partial: bool = False,
+) -> list[Function]:
     code = path.read_text(encoding="utf-8", errors="replace")
+    try:
+        code = select_preprocessor_branches(code, defined_macros, undefined_macros)
+    except ValueError as exc:
+        if not allow_partial or not ("unknown definition status" in str(exc) or "unsupported preprocessor" in str(exc)):
+            raise
+        print(f"warning: partial diagram, unresolved macro configuration: {exc}", file=sys.stderr)
     tokenizer = CTokenizer(code)
     functions = CParser(tokenizer.tokenize()).parse_functions()
     for fn in functions:
@@ -1263,8 +1472,11 @@ def parse_source(path: Path) -> list[Function]:
     return functions
 
 
-def build_graph(functions: list[Function], detail_level: str = "standard") -> FlowGraph:
+def build_graph(
+    functions: list[Function], detail_level: str = "standard", *, joined: bool = False
+) -> FlowGraph:
     graph = FlowGraph()
+    graph.joined = joined
     if not functions:
         start = graph.add_node("terminator", "Start", 0, 40, "__global__")
         end = graph.add_node("terminator", "End", 0, 180, "__global__")
@@ -1280,23 +1492,99 @@ def build_graph(functions: list[Function], detail_level: str = "standard") -> Fl
         graph.functions.append(FunctionFlow(fn.name, start, end))
         builder = FlowBuilder(graph, end, fn.name, detail_level)
         exits, next_y = builder.build_sequence(fn.body, [ExitRef(start)], x_offset, start_y + 120)
+        builder.resolve_gotos()
         end_y = max(next_y + 20, graph.max_y + 50)
         graph.set_node_position(end, x_offset, end_y)
-        # 向后跳转、跨分支跳转在顺序构建时还没有匹配，统一在本函数内解析。
-        labels = {node.label[:-1]: node for node in graph.nodes[body_start:] if node.kind == "label"}
         for ref in exits:
             if ref.kind == "normal":
                 graph.add_edge(ref.node_id, end, ref.label)
-            elif ref.kind.startswith("goto:"):
-                name = ref.kind.removeprefix("goto:")
-                target = labels.get(name)
-                if target is None:
-                    raise ValueError(f"{fn.name}: unresolved goto label: {name}")
-                source = graph.node(ref.node_id)
-                graph.add_edge(source.id, target.id, "goto", backward=target.y <= source.y)
+        end_edges = [
+            edge
+            for edge in graph.edges
+            if edge.target == end
+            and graph.node(edge.source).function == fn.name
+        ]
+        side_counts = {-1: 0, 1: 0}
+        needs_join = len(end_edges) > 1
+        for edge in end_edges:
+            if side_routed_edge(graph, edge):
+                side_counts[route_side(graph, edge)] += 1
+                needs_join = True
+            if abs(graph.node(edge.source).x - x_offset) > 1:
+                needs_join = True
+        end_node = graph.node(end)
+        if not joined:
+            compact_rows(graph.nodes[body_start:] + [end_node], graph.node(start))
+        if joined and needs_join:
+            # 为所有回接横线预留空间，避免合流区穿过最后一个执行节点。
+            source_bottom = max(
+                graph.node(edge.source).y + graph.node(edge.source).h for edge in end_edges
+            )
+            merge_space = 50 + max(0, max(side_counts.values()) - 1) * 18
+            join_y = max(end_node.y - 48, source_bottom + merge_space)
+            graph.set_node_position(end, x_offset, max(end_node.y, join_y + 50))
+            join = graph.add_node("merge", "", x_offset, join_y, fn.name)
+            for edge in end_edges:
+                edge.target = join
+            graph.add_edge(join, end)
+            graph.edges[-1].end_join = True
         x_offset += 720
+    normalize_edge_labels(graph)
+    if not joined:
+        graph.max_y = max(node.y + node.h for node in graph.nodes)
     assign_route_lanes(graph)
     return graph
+
+
+def compact_rows(nodes: list[Node], start: Node) -> None:
+    """压缩整行之间的空白，不改变兄弟分支高度或控制流。"""
+    rows: dict[float, list[Node]] = {}
+    for node in nodes:
+        rows.setdefault(node.y, []).append(node)
+    bottom = start.y + start.h
+    shift = 0.0
+    for original_y, row in sorted(rows.items()):
+        # 多条旁路在同一目标上方转弯时，每条多留一段独立的折线空间。
+        incoming = max(node.forward_inputs for node in row)
+        gap = 50 + max(0, incoming - 2) * 18
+        shift += max(0.0, original_y - shift - bottom - gap)
+        for node in row:
+            node.y = original_y - shift
+            bottom = max(bottom, node.y + node.h)
+
+
+def semantic_edge_label(label: str) -> str:
+    return re.sub(r"^\d+\s*", "", label).strip()
+
+
+def display_edge_label(graph: FlowGraph, edge: Edge) -> str:
+    """返回语义已在节点上显示时，连线仅显示编号，内部语义保持不变。"""
+    source = graph.node(edge.source)
+    if graph.joined and source.kind == "return":
+        return re.sub(r"\s+\S.*$", "", edge.label)
+    return edge.label
+
+
+def is_end_join_edge(graph: FlowGraph, edge: Edge) -> bool:
+    """识别最终合流锚点到 End 的公共向下连线。"""
+    return (
+        edge.end_join
+        and graph.node(edge.source).kind == "merge"
+        and graph.node(edge.target).kind == "terminator"
+    )
+
+
+def normalize_edge_labels(graph: FlowGraph) -> None:
+    edge_no = 0
+    for edge in graph.edges:
+        semantic_label = semantic_edge_label(edge.label)
+        if graph.node(edge.source).kind == "merge" and not semantic_label:
+            edge.label = ""
+            continue
+        edge_no += 1
+        edge.label = str(edge_no)
+        if semantic_label:
+            edge.label += f" {semantic_label}"
 
 
 def write_mermaid(graph: FlowGraph, path: Path) -> None:
@@ -1305,6 +1593,9 @@ def write_mermaid(graph: FlowGraph, path: Path) -> None:
         label = mermaid_escape(node.label)
         if node.kind in {"terminator", "return"}:
             lines.append(f'    {node.id}(["{label}"])')
+        elif node.kind == "merge":
+            lines.append(f"    {node.id}(( ))")
+            lines.append(f"    style {node.id} fill:transparent,stroke:transparent,color:transparent")
         elif node.kind in {"decision", "switch"}:
             lines.append(f'    {node.id}{{"{label}"}}')
         elif node.kind == "io":
@@ -1312,7 +1603,7 @@ def write_mermaid(graph: FlowGraph, path: Path) -> None:
         else:
             lines.append(f'    {node.id}["{label}"]')
     for edge in graph.edges:
-        label = mermaid_escape(edge.label)
+        label = mermaid_escape(display_edge_label(graph, edge))
         arrow = f'|"{label}"| ' if label else ""
         lines.append(f"    {edge.source} --> {arrow}{edge.target}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -1337,11 +1628,14 @@ def write_plantuml(graph: FlowGraph, path: Path) -> None:
         '  edge [fontname="Arial", fontsize=11, arrowsize=0.75];',
     ]
     for node in graph.nodes:
+        if node.kind == "merge":
+            lines.append(f"  {node.id} [shape=point, style=invis, width=0, label=\"\"];")
+            continue
         shape = shapes.get(node.kind, "box")
         label = json.dumps(node.label, ensure_ascii=False)
         lines.append(f"  {node.id} [shape={shape}, label={label}];")
     for edge in graph.edges:
-        label = json.dumps(edge.label, ensure_ascii=False)
+        label = json.dumps(display_edge_label(graph, edge), ensure_ascii=False)
         constraint = ", constraint=false" if edge.backward else ""
         lines.append(f"  {edge.source} -> {edge.target} [label={label}{constraint}];")
     lines.extend(["}", "@enduml"])
@@ -1407,7 +1701,7 @@ def write_drawio(graph: FlowGraph, path: Path) -> None:
             "mxCell",
             {
                 "id": f"e{idx}",
-                "value": edge.label,
+                "value": display_edge_label(graph, edge),
                 "style": drawio_edge_style(graph, edge),
                 "parent": "1",
                 "source": edge.source,
@@ -1420,7 +1714,7 @@ def write_drawio(graph: FlowGraph, path: Path) -> None:
         if edge.backward or side_routed_edge(graph, edge):
             geom_attrs["x"] = "-0.85"
             geom_attrs["y"] = "-12"
-        elif graph.node(edge.source).kind == "switch" or graph.node(edge.target).forward_inputs > 1:
+        elif not graph.joined and (graph.node(edge.source).kind == "switch" or graph.node(edge.target).forward_inputs > 1):
             # 标签靠近各自分支的独立线段，避免在公共水平线上重叠。
             length = sum(math.dist(a, b) for a, b in zip(points, points[1:]))
             bias = max(0, 1 - 48 / max(1, length))
@@ -1438,6 +1732,8 @@ def write_drawio(graph: FlowGraph, path: Path) -> None:
 
 
 def drawio_style(kind: str) -> str:
+    if kind == "merge":
+        return "ellipse;whiteSpace=wrap;html=1;fillColor=none;strokeColor=none;opacity=0;"
     if kind in {"terminator", "return"}:
         return "ellipse;whiteSpace=wrap;html=1;"
     if kind in {"decision", "switch"}:
@@ -1456,21 +1752,46 @@ def drawio_style(kind: str) -> str:
 
 
 def drawio_edge_style(graph: FlowGraph, edge: Edge) -> str:
+    source = graph.node(edge.source)
+    target = graph.node(edge.target)
+    source_is_merge = source.kind == "merge"
+    target_is_merge = target.kind == "merge"
+    end_arrow = "none" if target_is_merge else "block"
     style = (
-        "edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;"
-        "startArrow=none;endArrow=block;endFill=1;jumpStyle=arc;jumpSize=8;labelBackgroundColor=#ffffff;"
+        "edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;"
+        "html=1;labelBackgroundColor=#ffffff;startArrow=none;jumpStyle=none;"
+        f"endArrow={end_arrow};endFill=1;"
     )
+    if not graph.joined:
+        style = style.replace("jumpStyle=none;", "jumpStyle=arc;jumpSize=8;")
     if edge.backward:
-        return style + "exitX=0;exitY=0.5;entryX=0;entryY=0.5;"
+        exit_port = "exitX=0;exitY=0.5;"
+        if source_is_merge:
+            exit_port = "exitX=0.5;exitY=0.5;exitPerimeter=0;"
+        entry_port = "entryX=0;entryY=0.5;"
+        if target_is_merge:
+            entry_port = "entryX=0.5;entryY=0.5;entryPerimeter=0;"
+        return style + exit_port + entry_port
+    if is_end_join_edge(graph, edge):
+        return style + "exitX=0.5;exitY=0.5;exitPerimeter=0;entryX=0.5;entryY=0;"
+    entry = "entryX=0.5;entryY=0;"
+    if target.y < source.y:
+        entry = "entryX=0.5;entryY=1;"
+    if target_is_merge:
+        entry = "entryX=0.5;entryY=0.5;entryPerimeter=0;"
+    if source_is_merge:
+        return style + "exitX=0.5;exitY=0.5;exitPerimeter=0;" + entry
     if side_routed_edge(graph, edge):
         side = route_side(graph, edge)
-        if graph.node(edge.target).forward_inputs > 1:
+        if direct_side_entry(graph, edge):
             anchor = 0 if side < 0 else 1
-            return style + f"exitX={anchor};exitY=0.5;entryX={anchor};entryY=0.5;"
+            entry = f"entryX={anchor};entryY=0.5;"
         if side < 0:
-            return style + "exitX=0;exitY=0.5;entryX=0.5;entryY=0;"
-        return style + "exitX=1;exitY=0.5;entryX=0.5;entryY=0;"
-    return style
+            return style + "exitX=0;exitY=0.5;" + entry
+        return style + "exitX=1;exitY=0.5;" + entry
+    if target.y >= source.y:
+        return style + "exitX=0.5;exitY=1;" + entry
+    return style + "exitX=0.5;exitY=0;" + entry
 
 
 def indent_xml(elem: ET.Element, level: int = 0) -> None:
@@ -1498,7 +1819,8 @@ def write_svg(graph: FlowGraph, path: Path) -> None:
     for edge in graph.edges:
         parts.append(svg_edge(graph, edge))
     for node in graph.nodes:
-        parts.append(svg_node(node))
+        if node.kind != "merge":
+            parts.append(svg_node(node))
     parts.append("</svg>")
     path.write_text("\n".join(parts), encoding="utf-8")
 
@@ -1520,7 +1842,9 @@ def svg_node(node: Node) -> str:
     elif node.kind in {"break", "continue"}:
         fill = "#fff2cc"
         stroke = "#d6b656"
-    if node.kind in {"terminator", "return"}:
+    if node.kind == "merge":
+        shape = f'<ellipse cx="{node.x:.1f}" cy="{y + node.h / 2:.1f}" rx="{node.w / 2:.1f}" ry="{node.h / 2:.1f}" fill="#333333" stroke="#333333"/>'
+    elif node.kind in {"terminator", "return"}:
         shape = f'<ellipse cx="{node.x:.1f}" cy="{y + node.h / 2:.1f}" rx="{node.w / 2:.1f}" ry="{node.h / 2:.1f}" fill="{fill}" stroke="{stroke}"/>'
     elif node.kind in {"decision", "switch"}:
         pts = f"{node.x:.1f},{y:.1f} {x + node.w:.1f},{y + node.h / 2:.1f} {node.x:.1f},{y + node.h:.1f} {x:.1f},{y + node.h / 2:.1f}"
@@ -1552,97 +1876,109 @@ def svg_edge(graph: FlowGraph, edge: Edge) -> str:
     points = edge_points(graph, edge)
     d = "M " + " L ".join(f"{x:.1f},{y:.1f}" for x, y in points)
     lx, ly = edge_label_point(graph, edge, points)
-    label = f'<text class="label" x="{lx + 6:.1f}" y="{ly - 6:.1f}">{html.escape(edge.label)}</text>' if edge.label else ""
-    return f'<path class="edge" d="{d}"/>{label}'
+    edge_label = display_edge_label(graph, edge)
+    label = f'<text class="label" x="{lx + 6:.1f}" y="{ly - 6:.1f}">{html.escape(edge_label)}</text>' if edge_label else ""
+    marker = ' style="marker-end:none"' if graph.node(edge.target).kind == "merge" else ""
+    return f'<path class="edge" d="{d}"{marker}/>{label}'
+
+
+def direct_side_entry(graph: FlowGraph, edge: Edge) -> bool:
+    """仅独立旁路从侧面进入真实节点，避免多条边在同一个端口重叠。"""
+    target = graph.node(edge.target)
+    if graph.joined or target.forward_inputs < 2 or target.kind in {"decision", "switch"}:
+        return False
+    return not any(
+        other is not edge and other.target == edge.target and not other.backward
+        and other.route_side == edge.route_side for other in graph.edges
+    )
 
 
 def edge_points(graph: FlowGraph, edge: Edge) -> list[tuple[float, float]]:
     s = graph.node(edge.source)
     t = graph.node(edge.target)
+    # 所有隐形锚点使用同一中心，避免透明几何体的上下边界造成断口。
+    source_bottom = s.y + s.h / 2 if s.kind == "merge" else s.y + s.h
+    source_left = s.x if s.kind == "merge" else s.x - s.w / 2
+    source_right = s.x if s.kind == "merge" else s.x + s.w / 2
+    target_left = t.x if t.kind == "merge" else t.x - t.w / 2
+    target_y = t.y + t.h / 2 if t.kind == "merge" else t.y
+    if is_end_join_edge(graph, edge):
+        source_y = s.y + s.h / 2
+        return [(s.x, source_y), (s.x, (source_y + t.y) / 2), (t.x, t.y)]
     if edge.backward:
-        # 回边绕过整个循环体，不能只按起止两个节点估算最左边界。
-        left = side_route_coordinate(graph, edge, -1, 240)
+        left = side_route_coordinate(graph, edge, -1, 80)
         return [
-            (s.x - s.w / 2, s.y + s.h / 2),
+            (source_left, s.y + s.h / 2),
             (left, s.y + s.h / 2),
             (left, t.y + t.h / 2),
-            (t.x - t.w / 2, t.y + t.h / 2),
+            (target_left, t.y + t.h / 2),
         ]
     if side_routed_edge(graph, edge) and t.y >= s.y:
         side = route_side(graph, edge)
-        if t.forward_inputs > 1:
-            # 主线从顶部进入，旁路直接连到同一节点侧面。
+        if direct_side_entry(graph, edge):
             rail = side_route_coordinate(graph, edge, side, 80 if side < 0 else 120)
             return [
                 (s.x + side * s.w / 2, s.y + s.h / 2),
-                (rail, s.y + s.h / 2),
-                (rail, t.y + t.h / 2),
+                (rail, s.y + s.h / 2), (rail, t.y + t.h / 2),
                 (t.x + side * t.w / 2, t.y + t.h / 2),
             ]
-        lane = side_lane_index(edge)
-        merge_y = t.y - 26 - lane * 12
-        if re.search(r"\b(return|throw|terminate)\b", edge.label):
-            merge_y = t.y - 26
-        if side < 0:
-            left = side_route_coordinate(graph, edge, -1, 80)
-            return [
-                (s.x - s.w / 2, s.y + s.h / 2),
-                (left, s.y + s.h / 2),
-                (left, merge_y),
-                (t.x, merge_y),
-                (t.x, t.y),
-            ]
-        right = side_route_coordinate(graph, edge, 1, 120)
-        return [
-            (s.x + s.w / 2, s.y + s.h / 2),
-            (right, s.y + s.h / 2),
-            (right, merge_y),
-            (t.x, merge_y),
-            (t.x, t.y),
-        ]
-    if t.y >= s.y:
-        mid_y = (s.y + s.h + t.y) / 2
-        if t.forward_inputs > 1 and s.x != t.x:
-            # 高度不同的兄弟分支在共同出口上方转弯，不从较长分支中间穿过。
-            mid_y = max(mid_y, t.y - 28)
-        return [(s.x, s.y + s.h), (s.x, mid_y), (t.x, mid_y), (t.x, t.y)]
-    return [(s.x, s.y), (t.x, t.y + t.h)]
-
-
-def side_route_coordinate(graph: FlowGraph, edge: Edge, side: int, base: float) -> float:
-    """沿途所有节点都应位于旁路或回边的内侧。"""
-    source = graph.node(edge.source)
-    target = graph.node(edge.target)
-    siblings = [edge]
-    if not edge.backward and target.forward_inputs > 1:
-        # 同侧分支共用走线，但各自保留到实际目标的有向边。
-        siblings = [
-            candidate
-            for candidate in graph.edges
+        peers = [
+            candidate for candidate in graph.edges
             if candidate.target == edge.target
-            and candidate.backward is False
+            and not candidate.backward
             and side_routed_edge(graph, candidate)
             and route_side(graph, candidate) == side
         ]
-    elif re.search(r"\b(return|throw|terminate)\b", edge.label):
-        # Every terminal edge ends at the same End node; use one outer rail.
-        siblings = [
-            candidate
-            for candidate in graph.edges
-            if re.search(r"\b(return|throw|terminate)\b", candidate.label)
-            and graph.node(candidate.target).id == target.id
+        peers.sort(key=lambda candidate: (
+            graph.node(candidate.source).y, edge_number(candidate.label)
+        ))
+        merge_y = t.y - 26 - peers.index(edge) * 18
+        skipped_nodes = [
+            node for node in graph.nodes
+            if node.id not in {s.id, t.id}
+            and node.y >= s.y + s.h
+            and node.y + node.h < t.y
+            and node.x - node.w / 2 <= t.x <= node.x + node.w / 2
         ]
-    top = min(target.y, min(graph.node(candidate.source).y for candidate in siblings))
-    bottom = max(
-        max(graph.node(candidate.source).y + graph.node(candidate.source).h, target.y + target.h)
-        for candidate in siblings
-    )
+        if skipped_nodes:
+            merge_y = max(merge_y, max(node.y + node.h for node in skipped_nodes) + 10)
+            merge_y = min(merge_y, t.y - 8)
+        if side < 0:
+            left = side_route_coordinate(graph, edge, -1, 80)
+            return [
+                (source_left, s.y + s.h / 2),
+                (left, s.y + s.h / 2),
+                (left, merge_y),
+                (t.x, merge_y),
+                (t.x, target_y),
+            ]
+        right = side_route_coordinate(graph, edge, 1, 120)
+        return [
+            (source_right, s.y + s.h / 2),
+            (right, s.y + s.h / 2),
+            (right, merge_y),
+            (t.x, merge_y),
+            (t.x, target_y),
+        ]
+    if t.y >= s.y:
+        mid_y = (source_bottom + target_y) / 2
+        if not graph.joined and t.forward_inputs > 1 and s.x != t.x:
+            mid_y = max(mid_y, t.y - 28)
+        return [(s.x, source_bottom), (s.x, mid_y), (t.x, mid_y), (t.x, target_y)]
+    source_top = s.y + s.h / 2 if s.kind == "merge" else s.y
+    target_bottom = t.y + t.h / 2 if t.kind == "merge" else t.y + t.h
+    return [(s.x, source_top), (t.x, target_bottom)]
+
+
+def side_route_coordinate(graph: FlowGraph, edge: Edge, side: int, base: float) -> float:
+    """同一函数统一使用节点外边界，确保通道编号和实际内外顺序一致。"""
+    source = graph.node(edge.source)
     nodes = [
         node
         for node in graph.nodes
-        if node.function == source.function and node.y < bottom and node.y + node.h > top
+        if node.function == source.function
     ]
-    offset = side_lane_offset(edge, base)
+    offset = base + side_lane_index(edge) * 72
     if side < 0:
         return min(node.x - node.w / 2 for node in nodes) - offset
     return max(node.x + node.w / 2 for node in nodes) + offset
@@ -1653,19 +1989,31 @@ def side_routed_edge(graph: FlowGraph, edge: Edge) -> bool:
     target = graph.node(edge.target)
     if target.y <= source.y:
         return False
-    terminal = re.search(r"\b(return|throw|terminate)\b", edge.label)
-    if terminal and abs(source.x - target.x) >= 20:
-        return True
-    if re.search(r"\b(break|goto)\b", edge.label):
+    if (
+        target.kind in {"terminator", "merge"}
+        and source.kind in {"return", "merge"}
+        and abs(source.x - target.x) < 20
+    ):
+        # 最后一个返回节点可以直连；提前返回仍需绕开后续流程。
+        blocked = any(
+            node.id not in {source.id, target.id}
+            and node.y < target.y
+            and node.y + node.h > source.y + source.h
+            and node.x - node.w / 2 <= source.x <= node.x + node.w / 2
+            for node in graph.nodes
+        )
+        if not blocked:
+            return False
+    if re.search(r"\b(break|goto|return|throw|terminate)\b", edge.label):
         return True
     # Any decision outcome that skips intermediate nodes needs a side channel.
     # This includes empty guard branches such as `if (invalid) { } else ...`.
-    if source.kind not in {"decision", "switch"} and not terminal:
+    if source.kind not in {"decision", "switch"}:
         return False
     source_bottom = source.y + source.h
     target_top = target.y
     for node in graph.nodes:
-        if node.id in {source.id, target.id} or node.function != source.function:
+        if node.id in {source.id, target.id}:
             continue
         overlaps_vertical_gap = node.y < target_top and node.y + node.h > source_bottom
         crosses_spine = node.x - node.w / 2 <= source.x <= node.x + node.w / 2
@@ -1675,7 +2023,7 @@ def side_routed_edge(graph: FlowGraph, edge: Edge) -> bool:
 
 
 def assign_route_lanes(graph: FlowGraph) -> None:
-    """按纵向范围分配通道，保留同侧真实合流的共享路径。"""
+    """按内短外长分配独立通道，只在竖向范围不重叠时复用通道。"""
     groups: dict[int, list[tuple[float, float, Edge]]] = {-1: [], 1: []}
     for edge in graph.edges:
         if edge.backward:
@@ -1691,30 +2039,19 @@ def assign_route_lanes(graph: FlowGraph) -> None:
         edge.route_side = side
         groups[side].append((top, bottom, edge))
 
-    # 内层先占近端通道，外层再从外侧绕行。同一合流目标的来边共用侧轨。
     for entries in groups.values():
-        lanes: list[list[tuple[float, float]]] = []
-        shared: dict[str, int] = {}
-        for top, bottom, edge in sorted(entries, key=lambda item: (item[1], item[0])):
-            target = graph.node(edge.target)
-            if not edge.backward and target.id in shared:
-                edge.route_lane = shared[target.id]
-                continue
-            for lane, intervals in enumerate(lanes):
-                if all(bottom <= start or top >= end for start, end in intervals):
-                    break
-            else:
-                lane = len(lanes)
-                lanes.append([])
-            lanes[lane].append((top, bottom))
+        lane_intervals: list[list[tuple[float, float]]] = []
+        for top, bottom, edge in sorted(entries, key=lambda item: (item[1], -item[0], edge_number(item[2].label))):
+            lane = 0
+            while lane < len(lane_intervals) and any(
+                top < occupied_bottom - 1 and bottom > occupied_top + 1
+                for occupied_top, occupied_bottom in lane_intervals[lane]
+            ):
+                lane += 1
+            if lane == len(lane_intervals):
+                lane_intervals.append([])
+            lane_intervals[lane].append((top, bottom))
             edge.route_lane = lane
-            if not edge.backward and target.forward_inputs > 1:
-                shared[target.id] = lane
-
-
-def side_lane_offset(edge: Edge, base: float) -> float:
-    # Stagger side channels so overlapping loop, break, and goto edges remain distinct.
-    return base + side_lane_index(edge) * 72
 
 
 def side_lane_index(edge: Edge) -> int:
@@ -1726,27 +2063,46 @@ def route_side(graph: FlowGraph, edge: Edge) -> int:
         return edge.route_side
     source = graph.node(edge.source)
     target = graph.node(edge.target)
+    if not graph.joined and source.x != target.x:
+        return -1 if source.x < target.x else 1
+    if re.search(r"\b(break|goto)\b", edge.label):
+        return 1
+    if source.kind == "decision" and target.kind == "merge":
+        inside_loop = any(
+            candidate.backward
+            and graph.node(candidate.target).y < source.y
+            and graph.node(candidate.source).y > target.y
+            for candidate in graph.edges
+        )
+        if inside_loop:
+            return -1
+    if source.kind == "return":
+        return -1
     if source.x < target.x - 10:
         return -1
-    if source.x == target.x and source.kind == "decision":
-        for fn in graph.functions:
-            if source.function == fn.name and source.x < graph.node(fn.start_id).x:
-                return -1
     return 1
 
 
 def edge_label_point(graph: FlowGraph, edge: Edge, points: list[tuple[float, float]]) -> tuple[float, float]:
     if side_routed_edge(graph, edge) or edge.backward:
         return points[1]
-    if graph.node(edge.source).kind == "switch":
+    if not graph.joined and graph.node(edge.source).kind == "switch":
         return points[-1][0] - 3 * len(edge.label), points[-1][1] - 18
-    if graph.node(edge.target).forward_inputs > 1:
+    if not graph.joined and graph.node(edge.target).forward_inputs > 1:
         return points[0][0], (points[0][1] + points[1][1]) / 2
+    if graph.node(edge.target).kind == "merge":
+        return points[1]
     return points[len(points) // 2]
 
 
 def write_png(graph: FlowGraph, png_path: Path) -> None:
-    from PIL import Image, ImageDraw, ImageFont
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError as exc:
+        raise RuntimeError(
+            "PNG preview requires Pillow; install Pillow or use --svg without --preview/--all. "
+            f"No placeholder PNG was written: {png_path}"
+        ) from exc
     min_x, min_y, max_x, max_y = graph_bounds(graph)
     width = max_x - min_x
     height = max_y - min_y
@@ -1763,17 +2119,20 @@ def write_png(graph: FlowGraph, png_path: Path) -> None:
     for edge in graph.edges:
         points = [pt(p) for p in edge_points(graph, edge)]
         draw.line(points, fill=(50, 50, 50), width=2)
-        draw_arrowhead(draw, points[-2], points[-1])
-        if edge.label:
+        if graph.node(edge.target).kind != "merge":
+            draw_arrowhead(draw, points[-2], points[-1])
+        edge_label = display_edge_label(graph, edge)
+        if edge_label:
             lx, ly = edge_label_point(graph, edge, [tuple(float(v) for v in p) for p in edge_points(graph, edge)])
             lx, ly = pt((lx, ly))
             tx, ty = lx + 4, ly - 14
-            bbox = draw.textbbox((tx, ty), edge.label, font=font)
+            bbox = draw.textbbox((tx, ty), edge_label, font=font)
             draw.rectangle((bbox[0] - 2, bbox[1] - 1, bbox[2] + 2, bbox[3] + 1), fill="white")
-            draw.text((tx, ty), edge.label, fill=(20, 20, 20), font=font)
+            draw.text((tx, ty), edge_label, fill=(20, 20, 20), font=font)
 
     for node in graph.nodes:
-        draw_png_node(draw, font, node, pt, scale)
+        if node.kind != "merge":
+            draw_png_node(draw, font, node, pt, scale)
     img.save(png_path)
 
 
@@ -1821,7 +2180,9 @@ def draw_png_node(draw, font, node: Node, pt, scale: float) -> None:
     elif node.kind in {"break", "continue"}:
         fill = (255, 242, 204)
         outline = (214, 182, 86)
-    if node.kind in {"terminator", "return"}:
+    if node.kind == "merge":
+        draw.ellipse((x1, y1, x2, y2), fill=(51, 51, 51), outline=(51, 51, 51), width=1)
+    elif node.kind in {"terminator", "return"}:
         draw.ellipse((x1, y1, x2, y2), fill=fill, outline=outline, width=2)
     elif node.kind in {"decision", "switch"}:
         draw.polygon([(cx, y1), (x2, cy), (cx, y2), (x1, cy)], fill=fill, outline=outline)
@@ -2538,8 +2899,11 @@ def convert(
     outputs: set[str] | None = None,
     function_name: str | None = None,
     detail_level: str = "standard",
+    defined_macros: set[str] | None = None,
+    undefined_macros: set[str] | None = None,
+    *, joined: bool = False, allow_partial: bool = False,
 ) -> dict[str, Path]:
-    functions = parse_source(source)
+    functions = parse_source(source, defined_macros, undefined_macros, allow_partial=allow_partial)
     if not functions:
         raise ValueError("No complete function definitions were parsed from the source file")
     if function_name:
@@ -2553,7 +2917,7 @@ def convert(
     out_dir = out_dir / output_folder_name(folder_source)
     out_dir.mkdir(parents=True, exist_ok=True)
     name = basename or output_folder_name(functions[0].name if len(functions) == 1 else source.stem)
-    graph = build_graph(functions, detail_level)
+    graph = build_graph(functions, detail_level, joined=joined)
     all_paths = {
         "mermaid": out_dir / f"{name}.mmd",
         "plantuml": out_dir / f"{name}.puml",
@@ -2584,7 +2948,9 @@ def convert(
     if "png" in requested:
         try:
             write_png(graph, all_paths["png"])
-        except ImportError as exc:
+        except RuntimeError as exc:
+            if not isinstance(exc.__cause__, ImportError):
+                raise
             print(f"warning: PNG preview unavailable ({exc}); using SVG instead.", file=sys.stderr)
             del paths["png"]
             requested.remove("png")
@@ -2623,6 +2989,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--name", default=None, help="Output basename without extension")
     parser.add_argument("--function", dest="function_name", help="Convert only the named function")
+    parser.add_argument("--define", action="append", default=[], metavar="NAME",
+                        help="Treat NAME as defined when selecting conditional compilation branches")
+    parser.add_argument("--undef", action="append", default=[], metavar="NAME",
+                        help="Treat NAME as undefined when selecting conditional compilation branches")
+    parser.add_argument("--joined", action="store_true", help="Use the previous invisible routing anchors")
+    parser.add_argument("--allow-partial", action="store_true", help="Allow a partial chart for unresolved macros")
     parser.add_argument(
         "--detail-level",
         choices=("overview", "standard", "detailed"),
@@ -2642,6 +3014,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project-prefix", default="", help="Function ID prefix, e.g. SWDD_CHARGE (sets function_id in DD/UT)")
     parser.add_argument("--all", action="store_true", help="Generate every supported artifact (implies --validate --dd --ut)")
     args = parser.parse_args(argv)
+    defined_macros = set(args.define)
+    undefined_macros = set(args.undef)
+    macro_names = defined_macros | undefined_macros
+    if any(not re.fullmatch(r"[A-Za-z_]\w*", name) for name in macro_names):
+        parser.error("--define and --undef require C identifier names")
+    if defined_macros & undefined_macros:
+        parser.error("a macro cannot be both --define and --undef")
     source = args.source
     if not source.exists():
         print(f"Input file does not exist: {source}", file=sys.stderr)
@@ -2673,14 +3052,20 @@ def main(argv: list[str] | None = None) -> int:
         # DD/UT 必须使用本次转换的数据，不能复用同名旧文件。
         outputs.add("analysis")
     try:
-        paths = convert(source, out_dir, args.name, outputs, args.function_name, args.detail_level)
+        paths = convert(
+            source, out_dir, args.name, outputs, args.function_name, args.detail_level,
+            defined_macros, undefined_macros, joined=args.joined, allow_partial=args.allow_partial,
+        )
     except Exception as exc:
         print(f"Conversion failed: {exc}", file=sys.stderr)
         return 1
     for key, value in paths.items():
         print(f"{key}: {value}")
 
-    # Structural validation
+    if "png" in outputs and "png" not in paths:
+        return 1
+
+    # 结构校验失败时不要继续生成测试资料。
     if args.validate and "drawio" in paths:
         validate_script = Path(__file__).resolve().parent / "validate.py"
         if validate_script.exists():
@@ -2700,7 +3085,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # DD/UT generation
     if (args.dd or args.ut) and "drawio" in paths:
-        analysis_path = paths["analysis"]
+        analysis_path = paths.get("analysis", paths["drawio"].with_suffix(".analysis.json"))
 
         if args.dd:
             dd_script = Path(__file__).resolve().parent / "dd_generator.py"
