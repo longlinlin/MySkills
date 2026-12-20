@@ -24,6 +24,25 @@ python code2flowchart/scripts/code2flowchart.py source.c --function target_func 
 
 生成文本图不需要安装渲染器。实际预览和检查见[本机渲染说明](references/flowchart-conventions.md#多格式产物与本机渲染)。遇到条件编译警告，请先核实目标硬件配置。
 
+#### 本地布局评分
+
+默认直连按节点边界控制行距，普通相邻行的空白最多 50 个绘图单位；多路合流和错行分支允许留出走线空间。紧凑布局不依赖模型。可用已有的合成 C 函数训练一个本地线性排序器，辅助比较分支列距、合流折点和循环退出方向。
+
+准备 UTF-8 文件 `samples.json`，内容为字符串数组，每项一个完整函数。应覆盖多种控制结构，训练集和验收函数分开。格式示例：
+
+```json
+["int f(int n){if(n<0)return -1; if(n>5)return 1; return 0;}",
+ "int g(int n){while(n){if(n==2)break; n--;} return n;}"]
+```
+
+```bash
+python code2flowchart/scripts/train_layout.py samples.json -o code2flowchart/output/layout-model.json
+python code2flowchart/scripts/code2flowchart.py source.c --function target_func --layout-model code2flowchart/output/layout-model.json -o output --validate
+python code2flowchart/scripts/validate.py output/target_func/target_func.drawio --strict
+```
+
+训练只解析文本，不编译或运行输入。用几何规则自动标注同一函数的排版优劣，训练成对排序权重，不微调大模型。脚本报告解析失败的样本编号和有效比较对数，权重 JSON 不含源码。可用不带模型的同一命令另存一份基准图，比较严格校验结果、编号、路径和原生渲染图。模型只适用于单函数直连图，不能与 `--joined` 同用。任一项节点重叠、穿框、交叉、共用长竖线或分支拥挤计数高于原图的候选均被淘汰。评分不能代替源码核对或标签目视检查；Mermaid 和 PlantUML 自行排版。
+
 ### 2. 生成全部产物（包含 DD 和 UT）
 
 ```bash

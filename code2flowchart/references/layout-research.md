@@ -13,7 +13,11 @@
 | [Graphviz splines](https://graphviz.org/docs/attrs/splines/)、[concentrate](https://graphviz.org/docs/attrs/concentrate/) | 正交路由有端口及边标签方面的限制；边集中是独立的布局选项 | 不把 `splines=ortho` 当作自动解决问题的开关，不通过集中边来掩盖不同退出分支。暂不替换现有布局器 |
 | [ELK libavoid](https://eclipse.dev/elk/reference/algorithms/org-eclipse-elk-alg-libavoid.html) | 专门处理节点位置不变时的避障布线，并提供交叉、共线路径、间距等独立选项 | 继续分别检查穿框、交叉、共线和间距。未来若引入独立路由器，应作为可验证的可选后端，而不是新增不透明的默认依赖 |
 
-## 本项目当前绘图约定
+## 布局模式
+
+当前默认按[控制流与绘图规范](flowchart-conventions.md)直连实际目标，不画合流圆点；`do` 作为回边入口，保留连续编号和返回标签。普通行距由节点边界而非中心决定，复杂单函数可选用[本地布局评分](../USAGE.md#本地布局评分)。以下为原有隐形锚点模式的调研和验收记录，使用 `--joined` 复现，不代表当前默认输出。
+
+## 隐形锚点模式的绘图约定
 
 1. 先保留源码控制流，再决定如何合框和布线。不能为了无交叉而删除 `return/break/continue` 或改变其目标。
 2. 连续声明、赋值、自增自减按原顺序放进同一处理框；判断、循环、标签、退出和独立调用会结束该组。

@@ -804,6 +804,8 @@ class FlowGraph:
         self.counter = 0
         self.edge_counter = 0
         self.joined = False
+        self.early_merge = False
+        self.side_breaks = False
         self.max_y = 0.0
 
     def add_node(self, kind: str, label: str, x: float, y: float, function: str = "") -> str:
@@ -1078,6 +1080,9 @@ class FlowBuilder:
             return [ExitRef(cond, "yes")] + else_exits, max(else_y, branch_y) + 20
         # 普通单分支沿主轴布置，双分支并排。
         then_x = x - self.X_GAP / 2 if stmt.else_body else x
+        side_break = self.g.side_breaks and bool(stmt.else_body and stmt.body) and stmt.body[-1].kind == "break"
+        if side_break:
+            then_x = x + self.X_GAP
         if not self.g.joined and not stmt.else_body and stmt.body and stmt.body[-1].kind in {"goto", "return", "throw", "terminate"}:
             # 提前退出放到侧面，让正常的 no 路径沿主轴向下。
             if x < self.g.node(self.end_id).x:
@@ -1090,18 +1095,28 @@ class FlowBuilder:
         )
         if stmt.else_body:
             else_start = len(self.g.nodes)
+            else_x = x + self.X_GAP / 2
+            else_start_y = branch_y
+            if side_break:
+                # 退出分支走右侧，普通分支沿主轴错开旁路的水平出线。
+                else_x = x
+                else_start_y += 32
             else_exits, else_y = self.build_sequence(
-                stmt.else_body, [ExitRef(cond, "no")], x + self.X_GAP / 2, branch_y
+                stmt.else_body, [ExitRef(cond, "no")], else_x, else_start_y
             )
             # 按分支实际宽度留出走线间距，长条件和嵌套分支不能共用固定列宽。
             left = self.g.nodes[then_start:else_start]
             right = self.g.nodes[else_start:]
+            if side_break:
+                left, right = right, left
             if left and right:
                 gap = min(n.x - n.w / 2 for n in right) - max(n.x + n.w / 2 for n in left)
                 if gap < 90:
-                    shift = (90 - gap) / 2
-                    for node in left:
-                        node.x -= shift
+                    shift = 90 - gap
+                    if not side_break:
+                        shift /= 2
+                        for node in left:
+                            node.x -= shift
                     for node in right:
                         node.x += shift
         else:
@@ -1473,10 +1488,12 @@ def parse_source(
 
 
 def build_graph(
-    functions: list[Function], detail_level: str = "standard", *, joined: bool = False
+    functions: list[Function], detail_level: str = "standard", *, joined: bool = False,
+    side_breaks: bool = False,
 ) -> FlowGraph:
     graph = FlowGraph()
     graph.joined = joined
+    graph.side_breaks = side_breaks
     if not functions:
         start = graph.add_node("terminator", "Start", 0, 40, "__global__")
         end = graph.add_node("terminator", "End", 0, 180, "__global__")
@@ -1514,7 +1531,7 @@ def build_graph(
                 needs_join = True
         end_node = graph.node(end)
         if not joined:
-            compact_rows(graph.nodes[body_start:] + [end_node], graph.node(start))
+            compact_rows(graph, graph.nodes[body_start:] + [end_node], graph.node(start))
         if joined and needs_join:
             # 为所有回接横线预留空间，避免合流区穿过最后一个执行节点。
             source_bottom = max(
@@ -1536,17 +1553,23 @@ def build_graph(
     return graph
 
 
-def compact_rows(nodes: list[Node], start: Node) -> None:
+def compact_rows(graph: FlowGraph, nodes: list[Node], start: Node) -> None:
     """压缩整行之间的空白，不改变兄弟分支高度或控制流。"""
     rows: dict[float, list[Node]] = {}
+    side_inputs: dict[str, int] = {}
     for node in nodes:
         rows.setdefault(node.y, []).append(node)
+        if node.forward_inputs > 2:
+            side_inputs[node.id] = 0
+    for edge in graph.edges:
+        if edge.target in side_inputs and not edge.backward and side_routed_edge(graph, edge):
+            side_inputs[edge.target] += 1
     bottom = start.y + start.h
     shift = 0.0
     for original_y, row in sorted(rows.items()):
         # 多条旁路在同一目标上方转弯时，每条多留一段独立的折线空间。
-        incoming = max(node.forward_inputs for node in row)
-        gap = 50 + max(0, incoming - 2) * 18
+        incoming = max(side_inputs.get(node.id, 0) for node in row)
+        gap = 50 + max(0, incoming - 1) * 18
         shift += max(0.0, original_y - shift - bottom - gap)
         for node in row:
             node.y = original_y - shift
@@ -1717,11 +1740,14 @@ def write_drawio(graph: FlowGraph, path: Path) -> None:
         elif not graph.joined and (graph.node(edge.source).kind == "switch" or graph.node(edge.target).forward_inputs > 1):
             # 标签靠近各自分支的独立线段，避免在公共水平线上重叠。
             length = sum(math.dist(a, b) for a, b in zip(points, points[1:]))
-            bias = max(0, 1 - 48 / max(1, length))
+            offset = -24
             if graph.node(edge.source).kind == "switch":
-                geom_attrs["x"] = f"{bias:.4f}"
-            else:
-                geom_attrs["x"] = f"{-bias:.4f}"
+                # 标签放在各 case 入箭头上方，不能让后绘制的公共横线划过文字。
+                offset = 17
+            elif graph.node(edge.target).forward_inputs > 2:
+                offset = -13
+            bias = max(0, 1 - 2 * abs(offset) / max(1, length))
+            geom_attrs["x"] = f"{math.copysign(bias, offset):.4f}"
         geom = ET.SubElement(cell, "mxGeometry", geom_attrs)
         if len(points) > 2:
             arr = ET.SubElement(geom, "Array", {"as": "points"})
@@ -1962,8 +1988,17 @@ def edge_points(graph: FlowGraph, edge: Edge) -> list[tuple[float, float]]:
         ]
     if t.y >= s.y:
         mid_y = (source_bottom + target_y) / 2
+        if not graph.joined and s.kind == "switch" and s.x != t.x:
+            mid_y = min(mid_y, source_bottom + 16)
         if not graph.joined and t.forward_inputs > 1 and s.x != t.x:
             mid_y = max(mid_y, t.y - 28)
+            if graph.early_merge:
+                # 内侧分支先回到主轴，再接收外侧的多条跳转，避免相互穿越。
+                side = -1 if s.x < t.x else 1
+                peers = sum(1 for other in graph.edges
+                            if other.target == t.id and other.route_side == side and not other.backward)
+                if peers > 1:
+                    mid_y = max(source_bottom + 24, t.y - 26 - 18 * peers)
         return [(s.x, source_bottom), (s.x, mid_y), (t.x, mid_y), (t.x, target_y)]
     source_top = s.y + s.h / 2 if s.kind == "merge" else s.y
     target_bottom = t.y + t.h / 2 if t.kind == "merge" else t.y + t.h
@@ -1991,7 +2026,8 @@ def side_routed_edge(graph: FlowGraph, edge: Edge) -> bool:
         return False
     if (
         target.kind in {"terminator", "merge"}
-        and source.kind in {"return", "merge"}
+        and (source.kind in {"return", "merge"} or
+             (not graph.joined and semantic_edge_label(edge.label) == "terminate"))
         and abs(source.x - target.x) < 20
     ):
         # 最后一个返回节点可以直连；提前返回仍需绕开后续流程。
@@ -2052,6 +2088,35 @@ def assign_route_lanes(graph: FlowGraph) -> None:
                 lane_intervals.append([])
             lane_intervals[lane].append((top, bottom))
             edge.route_lane = lane
+
+
+def layout_candidates(graph: FlowGraph, functions: list[Function], detail_level: str) -> Iterable[FlowGraph]:
+    """保留原图作为基准，只试排分支列距和多路合流的折点。"""
+    from copy import deepcopy
+
+    yield graph
+    center = graph.node(graph.functions[0].start_id).x
+    if all(node.x == center for node in graph.nodes):
+        return
+    if any(node.kind == "break" and node.x < center for node in graph.nodes):
+        alternate = build_graph(functions, detail_level, side_breaks=True)
+        alternate.early_merge = True
+        # 跨分支 goto 的前后方向取决于行高；重排不得改变任何跳转的语义。
+        if len(graph.edges) == len(alternate.edges) and all(
+            (a.source, a.target, a.label, a.backward) == (b.source, b.target, b.label, b.backward)
+            for a, b in zip(graph.edges, alternate.edges)
+        ):
+            yield alternate
+    for scale in (1.0, 0.85, 1.25, 1.6, 2.0):
+        candidate = deepcopy(graph)
+        candidate.early_merge = True
+        for node in candidate.nodes:
+            node.x = round(center + (node.x - center) * scale, 1)
+        for edge in candidate.edges:
+            edge.route_side = 0
+            edge.route_lane = 0
+        assign_route_lanes(candidate)
+        yield candidate
 
 
 def side_lane_index(edge: Edge) -> int:
@@ -2902,6 +2967,7 @@ def convert(
     defined_macros: set[str] | None = None,
     undefined_macros: set[str] | None = None,
     *, joined: bool = False, allow_partial: bool = False,
+    layout_model: Path | None = None,
 ) -> dict[str, Path]:
     functions = parse_source(source, defined_macros, undefined_macros, allow_partial=allow_partial)
     if not functions:
@@ -2918,6 +2984,13 @@ def convert(
     out_dir.mkdir(parents=True, exist_ok=True)
     name = basename or output_folder_name(functions[0].name if len(functions) == 1 else source.stem)
     graph = build_graph(functions, detail_level, joined=joined)
+    if layout_model is not None:
+        from layout_model import choose_layout, load_weights
+
+        if joined or len(functions) != 1:
+            raise ValueError("--layout-model requires one function without --joined")
+        candidates = layout_candidates(graph, functions, detail_level)
+        graph = choose_layout(candidates, edge_points, load_weights(layout_model))
     all_paths = {
         "mermaid": out_dir / f"{name}.mmd",
         "plantuml": out_dir / f"{name}.puml",
@@ -2994,6 +3067,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--undef", action="append", default=[], metavar="NAME",
                         help="Treat NAME as undefined when selecting conditional compilation branches")
     parser.add_argument("--joined", action="store_true", help="Use the previous invisible routing anchors")
+    parser.add_argument("--layout-model", type=Path, help="Rank single-function layouts using local JSON weights")
     parser.add_argument("--allow-partial", action="store_true", help="Allow a partial chart for unresolved macros")
     parser.add_argument(
         "--detail-level",
@@ -3055,6 +3129,7 @@ def main(argv: list[str] | None = None) -> int:
         paths = convert(
             source, out_dir, args.name, outputs, args.function_name, args.detail_level,
             defined_macros, undefined_macros, joined=args.joined, allow_partial=args.allow_partial,
+            layout_model=args.layout_model,
         )
     except Exception as exc:
         print(f"Conversion failed: {exc}", file=sys.stderr)

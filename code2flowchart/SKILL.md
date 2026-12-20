@@ -45,6 +45,8 @@ python code2flowchart/scripts/code2flowchart.py source.c --function target -o ou
 
 生成或修改后按[自检规则](references/flowchart-self-check.md)运行 `validate.py --strict`，在图旁写 `<basename>.self-check.md`。缺少渲染证据标为 PARTIAL。改变布线前阅读[布局调研](references/layout-research.md)，修改后运行[固定验收样例](examples/acceptance/README.md)。只有复现旧版隐形锚点布局时使用 `--joined`。
 
+默认紧凑直连，按节点边界压缩留白，多路合流保留独立折线。复杂单函数已有本地评分权重时，可按[训练与使用](USAGE.md#本地布局评分)指定 `--layout-model`，复核交叉、穿框、共线及标签。未指定不加载模型，不自动训练或联网。
+
 1. 必须通过 `--validate` 或 `python code2flowchart/scripts/validate.py output/target/target.drawio`。非零退出码先排查；警告逐项核实。`--strict` 可将警告视为失败，`--score` 比较同一张图的不同布局，越低越好。XML 合法不证明语义正确。
 2. 对照源代码逐条追踪首轮不进入、正常一轮、跳转、提前返回和清理路径，只检查真实存在的分支。检查 Start、End 和所有箭头方向，不能凭空添加到 End 的路径。未解析到函数时停止，不交付空图。
 3. 分支直接连到共同的实际步骤或 End，默认所有格式禁止插入黑色圆点、空心圆或隐形占位节点。主线优先从上方进入，旁路从侧面进入，箭头只落在实际目标边界。边编号连续为 `1..N`，核对路径报告、JSON 和其他格式。
