@@ -53,7 +53,8 @@ python code2flowchart/scripts/ut_generator.py code2flowchart/output/func/func.an
 |------|---------|
 | `<fn>.dd.md` | Detailed Design document: Function ID, declaration, description, constraint, verification, parameter table, called-by/callings, function evaluation (branch num, cyclomatic complexity, interactivity, criticality), remark, flowchart link |
 | `<fn>.ut.md` | Unit Test design: Test case overview table, detailed test cases per path (ID, sequence, design method, test method, environment, goal, pre/post conditions) |
-| `<fn>.ut.cpp` | GoogleTest draft: `TEST_F()` with explicit `GTEST_SKIP`; configure FFF/gMock only from real declarations |
+| `<fn>.ut.cpp` | GoogleTest draft: `TEST_F()` with explicit `GTEST_SKIP`; reviewed scalar cases may use real return and trace assertions |
+| `<fn>.tst` | VectorCAST script: reviewed cases only, draft paths remain comments. See [路径单测](../USAGE.md#路径单测). |
 | `<fn>.ut.c` | Unity draft: `test_*()` with explicit `TEST_IGNORE_MESSAGE`; configure CMock from real declarations |
 
 ## DD Document Specification

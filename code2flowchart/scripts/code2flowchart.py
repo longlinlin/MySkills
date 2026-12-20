@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import html
 import json
 import math
@@ -113,7 +114,8 @@ TERMINATING_CALL_NAMES = {
     "_Exit",
     "quick_exit",
     "std::terminate",
-    "osThreadTerminate",
+    "std::abort",
+    "std::exit",
 }
 
 
@@ -142,6 +144,7 @@ class Function:
     line: int
     end_line: int = 0
     conditional_lines: list[int] = field(default_factory=list)
+    self_task_handle: str | None = None
 
 
 @dataclass
@@ -188,6 +191,7 @@ class FunctionPaths:
     function: str
     paths: list[list[PathStep]]
     truncated: bool = False
+    truncation_reason: str = ""
 
 
 @dataclass
@@ -525,16 +529,40 @@ class CParser:
         line = self.current().line
         parts = self.read_until(";")
         self.consume(";")
+        return self.expression_statement(parts, line)
+
+    def expression_statement(self, parts: list[Token], line: int) -> Statement:
+        # 只拆分含终止调用的顶层条件表达式，避免把参数或字符串当成独立跳转。
+        if any(t.text in {"abort", "exit", "terminate", "quick_exit", "_Exit", "osThreadTerminate"}
+               for t in parts):
+            scan = CParser(parts)
+            condition = scan.read_until("?")
+            if scan.consume("?"):
+                start = scan.i
+                depth = 0
+                for index in range(start, len(parts)):
+                    token = parts[index].text
+                    if token == ":" and not depth:
+                        yes = self.expression_statement(parts[start:index], line)
+                        no = self.expression_statement(parts[index + 1:], line)
+                        return Statement("if", f"if ({compact_tokens(condition)})", [yes], [no], line=line)
+                    if token in {"?", "(", "[", "{"}:
+                        depth += 1
+                    elif token in {":", ")", "]", "}"}:
+                        depth -= 1
         raw_label = compact_tokens(parts)
         label = display_flow_label(raw_label)
         if re.match(r"^TRACE_ERROR\s*\(", raw_label):
             kind = "expr"
         elif re.match(r"^TRACE_(?:INFO|WARN)\s*\(", raw_label):
             kind = "trace"
-        elif is_io_label(raw_label):
-            kind = "io"
         elif is_terminating_call(raw_label):
             kind = "terminate"
+        elif re.fullmatch(r"osThreadTerminate\s*\(\s*[A-Za-z_]\w*\s*\)", raw_label):
+            label = raw_label
+            kind = "expr"
+        elif is_io_label(raw_label):
+            kind = "io"
         else:
             kind = "expr"
         return Statement(kind, label=label, line=line)
@@ -724,8 +752,11 @@ def is_io_label(label: str) -> bool:
 
 
 def is_terminating_call(label: str) -> bool:
+    # 终止其他任务不表示当前函数退出；未知句柄保留后续路径。
+    if re.fullmatch(r"osThreadTerminate\s*\(\s*osThreadGetId\s*\(\s*\)\s*\)", label):
+        return True
     names = "|".join(re.escape(name) for name in sorted(TERMINATING_CALL_NAMES, key=len, reverse=True))
-    return bool(re.search(r"(?:^|\s)(?:" + names + r")\s*\(", label))
+    return bool(re.match(rf"^(?:::)?(?:{names})\s*\(", label))
 
 
 def display_flow_label(label: str) -> str:
@@ -806,7 +837,25 @@ class FlowGraph:
         self.joined = False
         self.early_merge = False
         self.side_breaks = False
+        self.label_shift = 0
         self.max_y = 0.0
+
+    def label_geometry(self, edge: Edge, points: list[tuple[float, float]]) -> tuple[float, float]:
+        """返回 draw.io 的相对弧长和法向偏移，评分器与导出共用。"""
+        if edge.backward or side_routed_edge(self, edge):
+            return -0.85 + self.label_shift, -12
+        source = self.node(edge.source)
+        target = self.node(edge.target)
+        if self.joined or (source.kind != "switch" and target.forward_inputs <= 1):
+            return 0, 0
+        length = sum(math.dist(a, b) for a, b in zip(points, points[1:]))
+        offset = -24
+        if source.kind == "switch":
+            offset = 17
+        elif target.forward_inputs > 2:
+            offset = -13
+        bias = max(0, 1 - 2 * abs(offset) / max(1, length))
+        return round(math.copysign(bias, offset), 4), 0
 
     def add_node(self, kind: str, label: str, x: float, y: float, function: str = "") -> str:
         self.counter += 1
@@ -939,6 +988,7 @@ class FlowBuilder:
         self.detail_level = detail_level
         self.labels: dict[str, str] = {}
         self.gotos: list[tuple[str, str]] = []
+        self.throw_handlers: list[list[ExitRef]] = []
 
     def resolve_gotos(self) -> None:
         """函数建图后统一解析跳转，覆盖向前、向后和跨块的标签引用。"""
@@ -1011,7 +1061,10 @@ class FlowBuilder:
         if stmt.kind == "throw":
             node = self.g.add_node("return", stmt.label, x, y, self.function)
             self.g.connect(incoming, node)
-            self.g.add_edge(node, self.end_id, "throw")
+            if self.throw_handlers:
+                self.throw_handlers[-1].append(ExitRef(node, "throw"))
+            else:
+                self.g.add_edge(node, self.end_id, "throw")
             return [ExitRef(node, kind="throw")], self.next_y_after(node)
         if stmt.kind == "goto":
             node = self.g.add_node("goto", stmt.label, x, y, self.function)
@@ -1029,7 +1082,7 @@ class FlowBuilder:
         if stmt.kind in {"break", "continue"}:
             node = self.g.add_node(stmt.kind, stmt.label, x, y, self.function)
             self.g.connect(incoming, node)
-            return [ExitRef(node, kind=stmt.kind)], self.next_y_after(node)
+            return [ExitRef(node, stmt.kind, kind=stmt.kind)], self.next_y_after(node)
         if stmt.kind == "if":
             return self.build_if(stmt, incoming, x, y)
         if stmt.kind in {"while", "for"}:
@@ -1080,8 +1133,9 @@ class FlowBuilder:
             return [ExitRef(cond, "yes")] + else_exits, max(else_y, branch_y) + 20
         # 普通单分支沿主轴布置，双分支并排。
         then_x = x - self.X_GAP / 2 if stmt.else_body else x
-        side_break = self.g.side_breaks and bool(stmt.else_body and stmt.body) and stmt.body[-1].kind == "break"
-        if side_break:
+        side_exit = (self.g.side_breaks and bool(stmt.else_body and stmt.body)
+                     and stmt.body[-1].kind in {"break", "return", "throw", "goto", "terminate"})
+        if side_exit:
             then_x = x + self.X_GAP
         if not self.g.joined and not stmt.else_body and stmt.body and stmt.body[-1].kind in {"goto", "return", "throw", "terminate"}:
             # 提前退出放到侧面，让正常的 no 路径沿主轴向下。
@@ -1097,7 +1151,7 @@ class FlowBuilder:
             else_start = len(self.g.nodes)
             else_x = x + self.X_GAP / 2
             else_start_y = branch_y
-            if side_break:
+            if side_exit:
                 # 退出分支走右侧，普通分支沿主轴错开旁路的水平出线。
                 else_x = x
                 else_start_y += 32
@@ -1107,13 +1161,13 @@ class FlowBuilder:
             # 按分支实际宽度留出走线间距，长条件和嵌套分支不能共用固定列宽。
             left = self.g.nodes[then_start:else_start]
             right = self.g.nodes[else_start:]
-            if side_break:
+            if side_exit:
                 left, right = right, left
             if left and right:
                 gap = min(n.x - n.w / 2 for n in right) - max(n.x + n.w / 2 for n in left)
                 if gap < 90:
                     shift = 90 - gap
-                    if not side_break:
+                    if not side_exit:
                         shift /= 2
                         for node in left:
                             node.x -= shift
@@ -1286,18 +1340,31 @@ class FlowBuilder:
         try_node = self.g.add_node("expr", "try", x, y, self.function)
         self.g.connect(incoming, try_node)
         exits: list[ExitRef] = []
+        self.throw_handlers.append([])
         body_exits, body_y = self.build_sequence(stmt.body, [ExitRef(try_node)], x, y + self.Y_GAP)
+        thrown = self.throw_handlers.pop()
         exits.extend(body_exits)
-        catch_count = len(stmt.cases)
-        start_x = x - self.X_GAP * (catch_count - 1) / 2 if catch_count else x
         max_y = body_y
+        # 没有编译器类型信息时保留类型化 catch 的候选路径，只有 catch (...) 必然截获。
+        catch_all = False
         for idx, (catch_label, body) in enumerate(stmt.cases):
-            catch_x = start_x + idx * self.X_GAP
+            catch_x = x + (idx + 1) * self.X_GAP
+            sources = thrown or [ExitRef(try_node, "possible exception")]
+            entries = [ExitRef(ref.node_id, f"{ref.label} {catch_label}") for ref in sources]
             catch_exits, catch_y = self.build_sequence(
-                body, [ExitRef(try_node, catch_label)], catch_x, y + self.Y_GAP
+                body, entries, catch_x, body_y + 40
             )
             exits.extend(catch_exits)
             max_y = max(max_y, catch_y)
+            if catch_label.replace(" ", "") == "catch(...)":
+                catch_all = True
+                break
+        if not catch_all:
+            for ref in thrown:
+                if self.throw_handlers:
+                    self.throw_handlers[-1].append(ref)
+                else:
+                    self.g.add_edge(ref.node_id, self.end_id, "throw unmatched")
         return exits, max_y + 20
 
 
@@ -1734,20 +1801,11 @@ def write_drawio(graph: FlowGraph, path: Path) -> None:
         )
         points = edge_points(graph, edge)
         geom_attrs = {"relative": "1", "as": "geometry"}
-        if edge.backward or side_routed_edge(graph, edge):
-            geom_attrs["x"] = "-0.85"
-            geom_attrs["y"] = "-12"
-        elif not graph.joined and (graph.node(edge.source).kind == "switch" or graph.node(edge.target).forward_inputs > 1):
-            # 标签靠近各自分支的独立线段，避免在公共水平线上重叠。
-            length = sum(math.dist(a, b) for a, b in zip(points, points[1:]))
-            offset = -24
-            if graph.node(edge.source).kind == "switch":
-                # 标签放在各 case 入箭头上方，不能让后绘制的公共横线划过文字。
-                offset = 17
-            elif graph.node(edge.target).forward_inputs > 2:
-                offset = -13
-            bias = max(0, 1 - 2 * abs(offset) / max(1, length))
-            geom_attrs["x"] = f"{math.copysign(bias, offset):.4f}"
+        relative, offset = graph.label_geometry(edge, points)
+        if relative:
+            geom_attrs["x"] = f"{relative:.4f}".rstrip("0").rstrip(".")
+        if offset:
+            geom_attrs["y"] = str(offset)
         geom = ET.SubElement(cell, "mxGeometry", geom_attrs)
         if len(points) > 2:
             arr = ET.SubElement(geom, "Array", {"as": "points"})
@@ -1792,6 +1850,8 @@ def drawio_edge_style(graph: FlowGraph, edge: Edge) -> str:
         style = style.replace("jumpStyle=none;", "jumpStyle=arc;jumpSize=8;")
     if edge.backward:
         exit_port = "exitX=0;exitY=0.5;"
+        if edge.source == edge.target and not graph.joined:
+            return style + exit_port + "entryX=0.25;entryY=0.25;entryPerimeter=0;"
         if source_is_merge:
             exit_port = "exitX=0.5;exitY=0.5;exitPerimeter=0;"
         entry_port = "entryX=0;entryY=0.5;"
@@ -1903,7 +1963,14 @@ def svg_edge(graph: FlowGraph, edge: Edge) -> str:
     d = "M " + " L ".join(f"{x:.1f},{y:.1f}" for x, y in points)
     lx, ly = edge_label_point(graph, edge, points)
     edge_label = display_edge_label(graph, edge)
-    label = f'<text class="label" x="{lx + 6:.1f}" y="{ly - 6:.1f}">{html.escape(edge_label)}</text>' if edge_label else ""
+    if graph.joined:
+        label = f'<text class="label" x="{lx + 6:.1f}" y="{ly - 6:.1f}">{html.escape(edge_label)}</text>' if edge_label else ""
+    else:
+        from layout_model import label_center
+
+        lx, ly = label_center(points, *graph.label_geometry(edge, points))
+        label = (f'<text class="label" text-anchor="middle" x="{lx:.1f}" y="{ly + 4:.1f}" '
+                 f'style="paint-order:stroke;stroke:white;stroke-width:3px">{html.escape(edge_label)}</text>')
     marker = ' style="marker-end:none"' if graph.node(edge.target).kind == "merge" else ""
     return f'<path class="edge" d="{d}"{marker}/>{label}'
 
@@ -1912,6 +1979,9 @@ def direct_side_entry(graph: FlowGraph, edge: Edge) -> bool:
     """仅独立旁路从侧面进入真实节点，避免多条边在同一个端口重叠。"""
     target = graph.node(edge.target)
     if graph.joined or target.forward_inputs < 2 or target.kind in {"decision", "switch"}:
+        return False
+    if any(other.source == target.id and other.backward and edge.route_side == -1
+           for other in graph.edges):
         return False
     return not any(
         other is not edge and other.target == edge.target and not other.backward
@@ -1933,6 +2003,13 @@ def edge_points(graph: FlowGraph, edge: Edge) -> list[tuple[float, float]]:
         return [(s.x, source_y), (s.x, (source_y + t.y) / 2), (t.x, t.y)]
     if edge.backward:
         left = side_route_coordinate(graph, edge, -1, 80)
+        if s.id == t.id and not graph.joined:
+            # 空循环从左侧绕到菱形左上边，不沿原线折返。
+            y = s.y + s.h / 2
+            top = s.y - 24
+            entry_x = s.x - s.w / 4
+            return [(source_left, y), (left, y), (left, top), (entry_x, top),
+                    (entry_x, s.y + s.h / 4)]
         return [
             (source_left, s.y + s.h / 2),
             (left, s.y + s.h / 2),
@@ -2044,7 +2121,7 @@ def side_routed_edge(graph: FlowGraph, edge: Edge) -> bool:
         return True
     # Any decision outcome that skips intermediate nodes needs a side channel.
     # This includes empty guard branches such as `if (invalid) { } else ...`.
-    if source.kind not in {"decision", "switch"}:
+    if source.kind not in {"decision", "switch", "continue"}:
         return False
     source_bottom = source.y + source.h
     target_top = target.y
@@ -2096,13 +2173,18 @@ def layout_candidates(graph: FlowGraph, functions: list[Function], detail_level:
 
     yield graph
     center = graph.node(graph.functions[0].start_id).x
+    if any(edge.route_side for edge in graph.edges):
+        shifted = deepcopy(graph)
+        shifted.label_shift = 0.12
+        yield shifted
     if all(node.x == center for node in graph.nodes):
         return
-    if any(node.kind == "break" and node.x < center for node in graph.nodes):
+    if any(node.kind in {"break", "return", "goto"} for node in graph.nodes):
         alternate = build_graph(functions, detail_level, side_breaks=True)
         alternate.early_merge = True
         # 跨分支 goto 的前后方向取决于行高；重排不得改变任何跳转的语义。
-        if len(graph.edges) == len(alternate.edges) and all(
+        moved = any(a.x != b.x or a.y != b.y for a, b in zip(graph.nodes, alternate.nodes))
+        if moved and len(graph.edges) == len(alternate.edges) and all(
             (a.source, a.target, a.label, a.backward) == (b.source, b.target, b.label, b.backward)
             for a, b in zip(graph.edges, alternate.edges)
         ):
@@ -2128,6 +2210,8 @@ def route_side(graph: FlowGraph, edge: Edge) -> int:
         return edge.route_side
     source = graph.node(edge.source)
     target = graph.node(edge.target)
+    if not graph.joined and "continue" in edge.label.split() and source.x == target.x:
+        return -1
     if not graph.joined and source.x != target.x:
         return -1 if source.x < target.x else 1
     if re.search(r"\b(break|goto)\b", edge.label):
@@ -2295,46 +2379,55 @@ def enumerate_function_paths(graph: FlowGraph, max_paths_per_function: int = 200
     for edges in outgoing.values():
         edges.sort(key=lambda item: edge_number(item[1].label))
 
-    max_depth = len(graph.edges) + sum(1 for edge in graph.edges if edge.backward) + 10
-
+    if max_paths_per_function < 1:
+        raise ValueError("max_paths_per_function must be positive")
+    nodes = {node.id: node for node in graph.nodes}
     for fn in graph.functions:
         paths: list[list[PathStep]] = []
-        truncated = False
-
-        def dfs(node_id: str, steps: list[PathStep], back_counts: dict[int, int]) -> None:
-            nonlocal truncated
-            if truncated:
-                return
+        steps: list[PathStep] = []
+        reason = ""
+        # 用显式栈保存分支游标。回边次数限制已经保证终止，不再按边数截断长循环。
+        initial = (fn.start_id, frozenset())
+        active = {initial}
+        stack = [(initial, iter(outgoing.get(fn.start_id, [])))]
+        budget = max(100000, len(graph.edges) * max_paths_per_function * 4)
+        while stack:
+            state, edges = stack[-1]
+            node_id, used = state
             if node_id == fn.end_id:
-                paths.append(list(steps))
-                if len(paths) >= max_paths_per_function:
-                    truncated = True
-                return
-            if len(steps) > max_depth:
-                return
-            for edge_idx, edge in outgoing.get(node_id, []):
-                if edge.backward and back_counts.get(edge_idx, 0) >= 1:
-                    continue
-                source = graph.node(edge.source)
-                target = graph.node(edge.target)
-                if source.function != fn.name or target.function != fn.name:
-                    continue
-                next_counts = dict(back_counts)
-                if edge.backward:
-                    next_counts[edge_idx] = next_counts.get(edge_idx, 0) + 1
-                steps.append(
-                    PathStep(
-                        edge_number(edge.label),
-                        edge.label,
-                        source.label,
-                        target.label,
-                    )
-                )
-                dfs(edge.target, steps, next_counts)
-                steps.pop()
-
-        dfs(fn.start_id, [], {})
-        results.append(FunctionPaths(fn.name, paths, truncated))
+                if len(paths) == max_paths_per_function:
+                    reason = "path limit"
+                    break
+                paths.append(steps.copy())
+            item = next(edges, None) if node_id != fn.end_id else None
+            if item is None:
+                active.remove(state)
+                stack.pop()
+                if steps:
+                    steps.pop()
+                continue
+            budget -= 1
+            if budget < 0:
+                reason = "exploration limit"
+                break
+            edge_idx, edge = item
+            if edge.backward and edge_idx in used:
+                continue
+            source = nodes[edge.source]
+            target = nodes[edge.target]
+            if source.function != fn.name or target.function != fn.name:
+                continue
+            next_used = used
+            if edge.backward:
+                next_used = used | {edge_idx}
+            next_state = (edge.target, next_used)
+            if next_state in active:
+                reason = "unmarked cycle"
+                continue
+            steps.append(PathStep(edge_number(edge.label), edge.label, source.label, target.label))
+            active.add(next_state)
+            stack.append((next_state, iter(outgoing.get(edge.target, []))))
+        results.append(FunctionPaths(fn.name, paths, bool(reason), reason))
     return results
 
 
@@ -2365,14 +2458,14 @@ def write_paths_report(path: Path, function_paths: list[FunctionPaths]) -> None:
         lines.append("")
         lines.append(f"Branch path count: {len(item.paths)}" + ("+" if item.truncated else ""))
         if item.truncated:
-            lines.append("Path listing was truncated at the configured maximum.")
+            lines.append(f"Path listing was truncated: {item.truncation_reason}.")
         if not item.paths:
             lines.append("- No complete Start-to-End path found.")
             lines.append("")
             continue
         for idx, steps in enumerate(item.paths, 1):
             sequence = "-".join(str(step.edge_no) for step in steps if step.edge_no)
-            lines.append(f"- Path {idx}: `{sequence}`")
+            lines.append(f"- Path {idx}: `{sequence}` (P{idx:03d})")
         lines.append("")
     path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
@@ -2688,6 +2781,7 @@ def path_to_json(idx: int, steps: list[PathStep]) -> dict[str, object]:
     conditions = path_conditions(steps)
     return {
         "id": idx,
+        "path_id": f"P{idx:03d}",
         "edge_sequence": edges,
         "edge_sequence_text": "-".join(str(edge) for edge in edges),
         "labels": labels,
@@ -2847,6 +2941,7 @@ def build_analysis(
                 "signature": fn.header,
                 "line": fn.line,
                 "conditional_compilation_lines": fn.conditional_lines,
+                "self_task_handle": fn.self_task_handle,
                 "function_id": "",  # filled by --project-prefix or LLM
                 "description_draft": draft_description(fn, calls, branches),
                 "constraint": "",   # filled by LLM
@@ -2870,6 +2965,7 @@ def build_analysis(
                 "branches": branches,
                 "branch_path_count": len(paths.paths),
                 "paths_truncated": paths.truncated,
+                "truncation_reason": paths.truncation_reason,
                 "paths_note": (
                     "Paths are enumerated combinatorially from the control-flow graph without "
                     "data-flow analysis. Some paths may combine contradictory branch outcomes "
@@ -2882,6 +2978,7 @@ def build_analysis(
                 "unit_test_scenarios": [
                     {
                         "id": row["id"],
+                        "path_id": row["path_id"],
                         "name": row["suggested_test_name"],
                         "covers_edges": row["edge_sequence"],
                         "conditions": row["conditions"],
@@ -2897,6 +2994,7 @@ def build_analysis(
         "schema_version": "0.2",
         "tool": "code2Flowchart",
         "source": str(source),
+        "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest() if source.is_file() else None,
         "xml_validation": {"ok": xml_ok, "message": xml_message},
         "artifacts": {key: str(value) for key, value in artifacts.items()},
         "test_framework_options": test_framework_options(),
@@ -2957,6 +3055,55 @@ def write_report(
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def optimize_rendered(graph, functions, detail_level, weights, report_path: Path):
+    """在临时目录试排，校验实际导出的 XML 和 SVG，最后只交付选中的布局。"""
+    from tempfile import TemporaryDirectory
+    from layout_model import FEATURES, choose_layout
+    from validate import check_page, overlap
+
+    trials = []
+    layouts = []
+    with TemporaryDirectory() as folder:
+        xml = Path(folder) / "trial.drawio"
+        svg = Path(folder) / "trial.svg"
+
+        def audit(candidate, features):
+            write_drawio(candidate, xml)
+            errors, warnings = check_page(ET.parse(xml).find("diagram"))
+            if errors:
+                raise ValueError("; ".join(errors))
+            write_svg(candidate, svg)
+            root = ET.parse(svg).getroot()
+            x, y, width, height = map(float, root.get("viewBox").split())
+            boxes = []
+            clipped = collisions = 0
+            for element in root.findall(".//{*}text[@class='label']"):
+                cx = float(element.get("x"))
+                cy = float(element.get("y")) - 4
+                w = sum(7 if c.isascii() else 12 for c in element.text or "") + 4
+                box = (cx - w / 2, cy - 8, w, 16)
+                collisions += sum(overlap(box, other) for other in boxes)
+                boxes.append(box)
+                if box[0] < x or box[1] < y or cx + w / 2 > x + width or cy + 8 > y + height:
+                    clipped += 1
+            layouts.append(candidate)
+            trials.append({"metrics": dict(zip(FEATURES, features)), "warnings": warnings,
+                           "svg_clipped": clipped, "svg_label_overlaps": collisions})
+            return len(warnings) + clipped + collisions
+
+        candidates = layout_candidates(graph, functions, detail_level)
+        best = choose_layout(candidates, edge_points, weights, audit)
+    report = {"selected": layouts.index(best), "ranker": "model" if weights else "rules",
+              "renderer": "internal SVG (estimated text bounds)", "trials": trials}
+    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    winner = trials[report["selected"]]
+    metrics = winner["metrics"]
+    if (winner["warnings"] or winner["svg_clipped"] or metrics["label_conflicts"]
+            or metrics["invalid_bends"] or metrics["overlaps"]):
+        print("warning: unresolved layout issues; review " + str(report_path), file=sys.stderr)
+    return best
+
+
 def convert(
     source: Path,
     out_dir: Path,
@@ -2968,6 +3115,8 @@ def convert(
     undefined_macros: set[str] | None = None,
     *, joined: bool = False, allow_partial: bool = False,
     layout_model: Path | None = None,
+    auto_layout: bool = False,
+    self_task_handle: str | None = None,
 ) -> dict[str, Path]:
     functions = parse_source(source, defined_macros, undefined_macros, allow_partial=allow_partial)
     if not functions:
@@ -2979,18 +3128,31 @@ def convert(
         ]
         if not functions:
             raise ValueError(f"Function not found: {function_name}")
+    if self_task_handle:
+        if not function_name or len(functions) != 1 or not re.fullmatch(r"[A-Za-z_]\w*", self_task_handle):
+            raise ValueError("--self-task-handle requires --function and one handle identifier")
+        fn = functions[0]
+        for stmt in statement_iter(fn.body):
+            if stmt.kind == "expr" and stmt.label.replace(" ", "") == f"osThreadTerminate({self_task_handle})":
+                stmt.kind = "terminate"
+                fn.self_task_handle = self_task_handle
+        if not fn.self_task_handle:
+            raise ValueError("no matching osThreadTerminate call in the selected function")
     folder_source = functions[0].name if len(functions) == 1 else (basename or source.stem)
     out_dir = out_dir / output_folder_name(folder_source)
     out_dir.mkdir(parents=True, exist_ok=True)
     name = basename or output_folder_name(functions[0].name if len(functions) == 1 else source.stem)
     graph = build_graph(functions, detail_level, joined=joined)
-    if layout_model is not None:
+    if auto_layout or layout_model is not None:
         from layout_model import choose_layout, load_weights
 
         if joined or len(functions) != 1:
-            raise ValueError("--layout-model requires one function without --joined")
-        candidates = layout_candidates(graph, functions, detail_level)
-        graph = choose_layout(candidates, edge_points, load_weights(layout_model))
+            raise ValueError("layout optimization requires one function without --joined")
+        weights = load_weights(layout_model) if layout_model else None
+        if auto_layout:
+            graph = optimize_rendered(graph, functions, detail_level, weights, out_dir / f"{name}.layout.json")
+        else:
+            graph = choose_layout(layout_candidates(graph, functions, detail_level), edge_points, weights)
     all_paths = {
         "mermaid": out_dir / f"{name}.mmd",
         "plantuml": out_dir / f"{name}.puml",
@@ -3002,6 +3164,9 @@ def convert(
         "analysis": out_dir / f"{name}.analysis.json",
     }
     requested = set(outputs or {"drawio"})
+    if auto_layout:
+        all_paths["layout"] = out_dir / f"{name}.layout.json"
+        requested.update({"layout", "svg"})
     requested.add("drawio")
     for fn in functions:
         if fn.conditional_lines:
@@ -3062,12 +3227,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--name", default=None, help="Output basename without extension")
     parser.add_argument("--function", dest="function_name", help="Convert only the named function")
+    parser.add_argument("--self-task-handle", help="Verified current RTOS task handle in the selected function")
     parser.add_argument("--define", action="append", default=[], metavar="NAME",
                         help="Treat NAME as defined when selecting conditional compilation branches")
     parser.add_argument("--undef", action="append", default=[], metavar="NAME",
                         help="Treat NAME as undefined when selecting conditional compilation branches")
     parser.add_argument("--joined", action="store_true", help="Use the previous invisible routing anchors")
     parser.add_argument("--layout-model", type=Path, help="Rank single-function layouts using local JSON weights")
+    parser.add_argument("--auto-layout", action="store_true", help="Render and audit alternate routes; save SVG and layout JSON")
     parser.add_argument("--allow-partial", action="store_true", help="Allow a partial chart for unresolved macros")
     parser.add_argument(
         "--detail-level",
@@ -3086,6 +3253,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dd", action="store_true", help="Generate Detailed Design document (.dd.md) from analysis.json")
     parser.add_argument("--ut", action="store_true", help="Generate Unit Test design (.ut.md) and test code (.ut.cpp, .ut.c)")
     parser.add_argument("--project-prefix", default="", help="Function ID prefix, e.g. SWDD_CHARGE (sets function_id in DD/UT)")
+    parser.add_argument("--vcast-unit", help="VectorCAST unit name; emit path cases and a .tst file")
+    parser.add_argument("--ut-cases", type=Path, help="Reviewed path inputs and expected results (JSON)")
     parser.add_argument("--all", action="store_true", help="Generate every supported artifact (implies --validate --dd --ut)")
     args = parser.parse_args(argv)
     defined_macros = set(args.define)
@@ -3102,6 +3271,9 @@ def main(argv: list[str] | None = None) -> int:
     skill_dir = Path(__file__).resolve().parent.parent
     out_dir = args.out_dir or skill_dir / "output"
     outputs = {"drawio"}
+    if args.vcast_unit or args.ut_cases:
+        args.ut = True
+        outputs.add("paths")
     if args.all:
         outputs = {"drawio", "png", "svg", "mermaid", "plantuml", "paths", "report", "analysis"}
         args.validate = True
@@ -3130,6 +3302,8 @@ def main(argv: list[str] | None = None) -> int:
             source, out_dir, args.name, outputs, args.function_name, args.detail_level,
             defined_macros, undefined_macros, joined=args.joined, allow_partial=args.allow_partial,
             layout_model=args.layout_model,
+            auto_layout=args.auto_layout,
+            self_task_handle=args.self_task_handle,
         )
     except Exception as exc:
         print(f"Conversion failed: {exc}", file=sys.stderr)
@@ -3179,6 +3353,10 @@ def main(argv: list[str] | None = None) -> int:
             ut_script = Path(__file__).resolve().parent / "ut_generator.py"
             if ut_script.exists():
                 cmd = [sys.executable, str(ut_script), str(analysis_path)]
+                if args.vcast_unit:
+                    cmd += ["--vcast-unit", args.vcast_unit]
+                if args.ut_cases:
+                    cmd += ["--ut-cases", str(args.ut_cases)]
                 if args.project_prefix:
                     cmd += ["--project-prefix", args.project_prefix]
                 result = subprocess.run(cmd)

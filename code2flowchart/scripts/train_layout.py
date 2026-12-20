@@ -26,6 +26,17 @@ def preferences(graph, functions):
         return [(source.x, source.y + source.h), (source.x, target.y), (target.x, target.y)]
 
     layouts.append(measure(graph, shortcut))
+
+    def backtrack(g, edge):
+        # 反例：沿同一线段先前进再折回，会生成无效的折线。
+        points = flow.edge_points(g, edge)
+        if edge is g.edges[0]:
+            x, y = points[0]
+            return [(x, y), (x, y + 12), (x, y)] + points[1:]
+        return points
+
+    if graph.edges:
+        layouts.append(measure(graph, backtrack))
     narrow = deepcopy(graph)
     for node in narrow.nodes:
         node.x *= 0.45
@@ -89,7 +100,7 @@ def main():
     if not pairs:
         parser.error("no distinct layouts to compare")
     weights = fit(pairs)
-    model = {"version": 1, "features": FEATURES, "weights": weights,
+    model = {"version": 2, "features": FEATURES, "weights": weights,
              "functions": used, "pairs": len(pairs)}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(model, indent=2) + "\n", encoding="utf-8")

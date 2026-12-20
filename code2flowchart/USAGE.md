@@ -43,6 +43,23 @@ python code2flowchart/scripts/validate.py output/target_func/target_func.drawio 
 
 训练只解析文本，不编译或运行输入。用几何规则自动标注同一函数的排版优劣，训练成对排序权重，不微调大模型。脚本报告解析失败的样本编号和有效比较对数，权重 JSON 不含源码。可用不带模型的同一命令另存一份基准图，比较严格校验结果、编号、路径和原生渲染图。模型只适用于单函数直连图，不能与 `--joined` 同用。任一项节点重叠、穿框、交叉、共用长竖线或分支拥挤计数高于原图的候选均被淘汰。评分不能代替源码核对或标签目视检查；Mermaid 和 PlantUML 自行排版。
 
+配合 `--auto-layout` 会在临时目录逐个导出和检查候选的 draw.io XML 与内置 SVG，根据告警、穿框、交叉、标签冲突、折返和线长选图。最终保存 `.svg` 与 `.layout.json`，其中 `selected` 是从 0 开始的候选下标。没有权重文件时按固定规则比较。V2 评分器兼容旧权重，新增指标仍做硬性检查。文字碰撞按估算宽度检查，不等于 draw.io 原生渲染保证，交付前仍需检查最终 PNG。
+
+### 路径单测
+
+以下以单函数 `clamp_value` 和 VectorCAST 环境中的实际单元名 `clamp` 为例。示例中两次使用相同的项目编号、源文件和预处理配置。不同模块分别生成时使用不同前缀。
+
+```bash
+python code2flowchart/scripts/code2flowchart.py clamp.cpp --function clamp_value --auto-layout --validate --vcast-unit clamp --project-prefix DEMO -o output
+python code2flowchart/scripts/code2flowchart.py clamp.cpp --function clamp_value --auto-layout --validate --vcast-unit clamp --project-prefix DEMO --ut-cases reviewed.json -o output
+```
+
+1. 第一条命令同时启用路径、分析和 UT。核对 `.paths.md`、`.analysis.json` 的 `paths_truncated` 和宏信息。回边仍按每个循环最多一次展开，默认最多 200 条完整 Start 到 End 路径；无完整出口的任务不能人为添加 End 路径。真实任务入口可用 `--function commtest --self-task-handle testTaskHandle` 明确当前任务句柄。普通未知句柄不表示本函数退出。
+2. 以 `.ut.template.json` 为基础单独维护 `reviewed.json`。填写 `header`（例如 `clamp.h`）。逐项确认 `cases` 内的 `inputs`（例如 `{"n":-2}`）、`expected`（例如 `-1`），确认可行后才将该项 `reviewed` 改为 `true`。保留源码哈希、函数、条件、路径和用例编号、边序列。源码或编号变化后重新核对，不能沿用旧映射。没有准备的记录可以删去，生成器仍会保留草稿。勿在生成的模板内维护已审用例。
+3. 第二条命令生成对应的 `.ut.cpp` 和 `.tst`。未确认项保持 GTest 跳过和 VectorCAST 注释；`.ut.c` 仍是 Unity 草稿。自动绑定只支持简单函数名、按值整数参数及整数返回值（假设项目 int 为 32 位，或显式 8/16/32 位定宽类型）。指针、浮点、依赖注入和副作用需手工夹具，不自动构造输入或预期。C 头文件需提供正确的 C++ 链接声明。
+4. 需要验证实际路径时，`trace` 可填 `{"reset":"trace_reset","read":"trace_edges"}`。由测试工程提供复位函数和返回以短横线连接的实测边号的 `const char* trace_edges()`，被测函数实际分支须有对应插桩。用 GoogleTest 编译运行并传 `--gtest_output=xml:results.xml`。核对 `path_id`、`expected_edges` 和 `observed_edges`。未设置 trace 时只断言返回值，不推断路径覆盖。
+5. VectorCAST 脚本把路径写入 TEST.NOTES，参数和返回值写入 TEST.VALUE 和 TEST.EXPECTED。按实际项目的单元、子程序及参数名复核，在对应环境导入、执行并归档报告。脚本不自动加载工程或测量覆盖率。
+
 ### 2. 生成全部产物（包含 DD 和 UT）
 
 ```bash
@@ -205,6 +222,9 @@ AI 按[时序集成测试模式](references/integration-test-design.md)撰写所
 | `<fn>.ut.md` | UT 测试用例设计 | `--ut` |
 | `<fn>.ut.cpp` | GoogleTest 跳过态草稿，FFF/gMock 按真实声明配置 | `--ut` |
 | `<fn>.ut.c` | Unity 忽略态草稿，CMock 按真实声明配置 | `--ut` |
+| `<fn>.ut.template.json` | 用例审查模板 | `--vcast-unit` 且未指定 `--ut-cases` |
+| `<fn>.tst` | VectorCAST 单元脚本，未审核记录仅注释 | `--vcast-unit` |
+| `<fn>.layout.json` | 候选渲染检查和布局选择记录 | `--auto-layout` |
 | `<fn>.ai-review.md` | AI 审查报告 | 代理模式手动触发 |
 | `<fn>.self-check.md` | 源码、严格结构与可用视觉自检结果 | 生成或修改后由 AI 执行，不是 CLI 自动生成 |
 | `<scope>.it.md` / `.timing.md` | 接口或时序集成测试设计 | AI 按需撰写，不是 CLI 参数 |

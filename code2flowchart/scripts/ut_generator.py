@@ -7,6 +7,7 @@
 """
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -69,6 +70,10 @@ def generate_ut_md(analysis: dict, paths_data: dict, project_prefix: str = "") -
         lines.append(f"**Test Environment:** {DEFAULT_TEST_ENVIRONMENT}  ")
         lines.append(f"**Test Frameworks:** {', '.join(test_frameworks) if test_frameworks else 'GoogleTest + FFF, Unity + CMock'}  ")
         lines.append(f"**Candidate Graph Paths:** {len(paths)}  ")
+        if fn.get("paths_truncated"):
+            lines.append(f"**路径截断，禁止视为完整清单：** {fn.get('truncation_reason') or 'limit'}")
+        if fn.get("conditional_compilation_lines"):
+            lines.append("**部分图：** 存在未展开的条件编译，须先确认目标配置。")
         lines.append("")
         lines.append("候选路径未经数据流可行性证明，不等于实测分支覆盖率；需按源码补充等价类、边界与故障注入用例。")
         lines.append("")
@@ -120,15 +125,21 @@ def generate_ut_md(analysis: dict, paths_data: dict, project_prefix: str = "") -
             lines.append(f"| **Function ID** | `{func_id}` |")
             lines.append(f"| **Function Name** | `{name}` |")
             lines.append(f"| **Sequence** | `{seq}` |")
+            lines.append(f"| **Path ID** | P{i+1:03d} |")
+            if path.get("reviewed"):
+                lines.append(f"| **确认的输入** | `{json.dumps(path['inputs'])}` |")
+                lines.append(f"| **确认的返回值** | `{path['expected']}` |")
             lines.append(f"| **Case Design Method** | {method} |")
             lines.append(f"| **Test Method** | {test_method} |")
             lines.append(f"| **Test Environment** | {DEFAULT_TEST_ENVIRONMENT} |")
             lines.append(f"| **Test Goal** | {goal} |")
             lines.append("| **Requirement / Source Reference** | TBD：需求、源码位置与当前图版本 |")
-            lines.append("| **Input / Dependency Setup** | TBD：具体参数、全局状态、真实签名与 mock 返回序列 |")
+            if not path.get("reviewed"):
+                lines.append("| **Input / Dependency Setup** | TBD：具体参数、全局状态、真实签名与 mock 返回序列 |")
             lines.append(f"| **Precondition** | (To be filled by review: set up mocks, initial state) |")
             lines.append(f"| **Action** | Call `{name}()` with appropriate arguments |")
-            lines.append(f"| **Expected Result** | (To be filled by review: assert expected behavior) |")
+            if not path.get("reviewed"):
+                lines.append("| **Expected Result** | (To be filled by review: assert expected behavior) |")
             lines.append(f"| **Post-condition** | (To be filled by review: verify final state) |")
             lines.append(f"| **Actual Result** | (To be filled after test execution) |")
             lines.append("| **Execution Status** | NE |")
@@ -208,6 +219,8 @@ def generate_gtest_cpp(analysis: dict, project_prefix: str = "") -> str:
         "",
     ]
 
+    if analysis.get("ut_header"):
+        lines.append(f'#include "{analysis["ut_header"]}"')
     fn_counter = 0
     for fn in functions:
         fn_counter += 1
@@ -248,6 +261,24 @@ def generate_gtest_cpp(analysis: dict, project_prefix: str = "") -> str:
         for i, path in enumerate(paths):
             tc_id = f"{func_id}_UT{i+1:03d}"
             seq = path.get("edge_sequence_text", "")
+            lines.append(f"// P{i+1:03d} | {tc_id} | {seq}")
+            if path.get("reviewed"):
+                arguments = ", ".join(str(path["inputs"][p["name"]]) for p in fn["parameters"])
+                lines.extend([f"TEST_F({suite}, {tc_id})", "{"])
+                lines.append(f'    RecordProperty("path_id", "P{i+1:03d}");')
+                lines.append(f'    RecordProperty("expected_edges", "{seq}");')
+                trace = analysis.get("trace")
+                if trace:
+                    lines.append(f"    {trace['reset']}();")
+                lines.append(f"    const auto result = {name}({arguments});")
+                lines.append(f"    EXPECT_EQ({path['expected']}, result);")
+                if trace:
+                    lines.append(f'    const char* observed = {trace["read"]}();')
+                    lines.append("    ASSERT_NE(nullptr, observed);")
+                    lines.append('    RecordProperty("observed_edges", observed);')
+                    lines.append(f'    EXPECT_STREQ("{seq}", observed);')
+                lines.extend(["}", ""])
+                continue
             conditions = path.get("conditions", [])
             pat_labels = path.get("labels", [])
             method = DEFAULT_DESIGN_METHOD
@@ -398,11 +429,125 @@ def generate_unity_c(analysis: dict, project_prefix: str = "") -> str:
 # Main
 # ---------------------------------------------------------------------------
 
+def case_template(analysis: dict, prefix: str) -> dict:
+    """按函数和边序列锁定用例，不把路径编号当成跨版本稳定标识。"""
+    records = []
+    for number, fn in enumerate(analysis["functions"], 1):
+        function_id = _function_id(fn, number, prefix)
+        for index, path in enumerate(fn["paths"], 1):
+            records.append({
+                "function": fn["name"], "path_id": f"P{index:03d}",
+                "case_id": f"{function_id}_UT{index:03d}",
+                "edge_sequence": path["edge_sequence"],
+                "conditions": path["conditions"],
+                "reviewed": False,
+                "inputs": {param["name"]: None for param in fn["parameters"]},
+                "expected": None,
+            })
+    return {"source_sha256": analysis.get("source_sha256"), "header": "", "trace": None, "cases": records}
+
+
+def checked_integer(value, type_name: str) -> None:
+    """只自动绑定明确的整数；指针、浮点和结构体交给项目夹具处理。"""
+    name = re.sub(r"\b(const|volatile|static|inline|extern)\b", "", type_name).strip()
+    fixed = re.fullmatch(r"(u?)int(8|16|32)_t", name)
+    if fixed:
+        unsigned = bool(fixed[1])
+        bits = int(fixed[2])
+    elif name in {"int", "signed int", "unsigned", "unsigned int"}:
+        unsigned = name.startswith("unsigned")
+        bits = 32
+    else:
+        raise ValueError(f"unsupported automatic binding: {type_name}")
+    low = 0 if unsigned else -(1 << (bits - 1))
+    high = (1 << (bits if unsigned else bits - 1)) - 1
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"invalid value for {type_name}: {value!r}")
+
+
+def bind_cases(analysis: dict, template: dict, config: dict) -> None:
+    """仅将经过确认且与本次分析完全匹配的记录提升为可执行用例。"""
+    if not template["source_sha256"] or config.get("source_sha256") != template["source_sha256"]:
+        raise ValueError("source hash mismatch; regenerate the case template")
+    header = config.get("header", "")
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_./-]*\.(h|hpp)", header) or ".." in header:
+        raise ValueError("provide a relative .h or .hpp header")
+    trace = config.get("trace")
+    if trace is not None:
+        if not isinstance(trace, dict) or set(trace) != {"reset", "read"} or not all(
+                re.fullmatch(r"[A-Za-z_]\w*", value) for value in trace.values()):
+            raise ValueError("trace requires reset and read function names")
+    lookup = {record["case_id"]: record for record in template["cases"]}
+    if len(lookup) != len(template["cases"]):
+        raise ValueError("duplicate test case IDs")
+    functions = {fn["name"]: fn for fn in analysis["functions"]}
+    if len(functions) != len(analysis["functions"]):
+        raise ValueError("select a single overload before binding tests")
+    seen = set()
+    for record in config["cases"]:
+        case_id = record["case_id"]
+        current = lookup.get(case_id)
+        if not current or case_id in seen:
+            raise ValueError(f"unknown or duplicate case ID: {case_id}")
+        seen.add(case_id)
+        for key in ("function", "path_id", "edge_sequence", "conditions"):
+            if current[key] != record.get(key):
+                raise ValueError(f"{case_id}: {key} mismatch; check the current diagram")
+        if record.get("reviewed") is not True:
+            continue
+        fn = functions[record["function"]]
+        if fn.get("conditional_compilation_lines"):
+            raise ValueError(f"{case_id}: resolve conditional compilation first")
+        if not re.fullmatch(r"[A-Za-z_]\w*", fn["name"]):
+            raise ValueError(f"{case_id}: unsupported function name")
+        if set(record["inputs"]) != set(current["inputs"]):
+            raise ValueError(f"{case_id}: input names mismatch")
+        for param in fn["parameters"]:
+            if param.get("is_pointer") or param.get("is_reference"):
+                raise ValueError(f"{case_id}: pointer or reference needs a fixture")
+            checked_integer(record["inputs"][param["name"]], param["type"])
+        checked_integer(record["expected"], fn["return_value"]["type"])
+        index = int(current["path_id"][1:]) - 1
+        fn["paths"][index].update(reviewed=True, inputs=record["inputs"], expected=record["expected"])
+    analysis["ut_header"] = header
+    analysis["trace"] = trace
+
+
+def generate_vcast(analysis: dict, unit: str, prefix: str = "") -> str:
+    """输出 VectorCAST 测试脚本；草稿仅写注释，不能被误执行。"""
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", unit):
+        raise ValueError("invalid VectorCAST unit")
+    lines = ["TEST.SCRIPT_FEATURE:MIXED_CASE_NAMES", "TEST.SCRIPT_FEATURE:MULTIPLE_UUT_SUPPORT",
+             f"TEST.UNIT:{unit}"]
+    for number, fn in enumerate(analysis["functions"], 1):
+        name = fn["name"]
+        function_id = _function_id(fn, number, prefix)
+        if not all(re.fullmatch(r"[A-Za-z_]\w*", item) for item in (name, function_id)):
+            raise ValueError("VectorCAST requires simple unit, function and case identifiers")
+        if fn.get("paths_truncated"):
+            lines.append("-- PARTIAL: candidate paths truncated")
+        for index, path in enumerate(fn["paths"], 1):
+            case_id = f"{function_id}_UT{index:03d}"
+            note = f"{name} P{index:03d} edges={path['edge_sequence_text']}"
+            if not path.get("reviewed"):
+                lines.append(f"-- DRAFT {case_id}: {note}")
+                continue
+            lines.extend([f"TEST.SUBPROGRAM:{name}", "TEST.NEW", f"TEST.NAME:{case_id}",
+                          "TEST.NOTES:", note, "TEST.END_NOTES:"])
+            for param in fn["parameters"]:
+                key = param["name"]
+                lines.append(f"TEST.VALUE:{unit}.{name}.{key}:{path['inputs'][key]}")
+            lines.extend([f"TEST.EXPECTED:{unit}.{name}.return:{path['expected']}", "TEST.END"])
+    return "\n".join(lines) + "\n"
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Generate Unit Test design (.ut.md) and test code from analysis.json"
     )
     ap.add_argument("analysis_json", type=Path, help="Path to analysis.json produced by code2flowchart.py")
+    ap.add_argument("--vcast-unit", help="VectorCAST unit for .tst export")
+    ap.add_argument("--ut-cases", type=Path, help="Reviewed case JSON; never overwritten")
     ap.add_argument("--project-prefix", default="",
                     help="Function ID prefix, e.g. SWDD_CHARGE (sets function_id)")
     ap.add_argument("-o", "--output-dir", type=Path, default=None,
@@ -426,6 +571,11 @@ def main():
         pass  # paths data is already embedded in analysis.json
 
     prefix = args.project_prefix
+    if args.vcast_unit or args.ut_cases:
+        if prefix and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", prefix):
+            ap.error("project prefix must be a C identifier")
+        if len(analysis["functions"]) != 1:
+            ap.error("select a single function for reviewed tests or VectorCAST")
     fn_name = analysis.get("functions", [{}])[0].get("name", analysis_path.stem.split(".")[0])
 
     def _out_path(suffix: str) -> Path:
@@ -435,6 +585,25 @@ def main():
             p = analysis_path.parent / f"{fn_name}{suffix}"
         p.parent.mkdir(parents=True, exist_ok=True)
         return p
+
+    if args.vcast_unit or args.ut_cases:
+        try:
+            template = case_template(analysis, prefix)
+            if not template["cases"]:
+                print("warning: no complete Start-to-End paths; no executable cases", file=sys.stderr)
+            if args.ut_cases:
+                config = json.loads(args.ut_cases.read_text(encoding="utf-8-sig"))
+                bind_cases(analysis, template, config)
+            else:
+                _out_path(".ut.template.json").write_text(
+                    json.dumps(template, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            if args.vcast_unit:
+                script = generate_vcast(analysis, args.vcast_unit, prefix)
+                tst = _out_path(".tst")
+                tst.write_text(script, encoding="utf-8")
+                print(f"VectorCAST: {tst}")
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            ap.error(str(exc))
 
     # Generate .ut.md
     ut_md = generate_ut_md(analysis, paths_data, prefix)

@@ -47,6 +47,14 @@ python code2flowchart/scripts/code2flowchart.py source.c --function target -o ou
 
 默认紧凑直连，按节点边界压缩留白，多路合流保留独立折线。复杂单函数已有本地评分权重时，可按[训练与使用](USAGE.md#本地布局评分)指定 `--layout-model`，复核交叉、穿框、共线及标签。未指定不加载模型，不自动训练或联网。
 
+复杂单函数建议加 `--auto-layout`：逐个渲染候选并检查 XML 和 SVG，读取 `.layout.json` 中的选中项和残留问题。文字边界是估算，仍需查看原生图。
+
+## 从路径到单测
+
+涉及 GTest、GoogleTest、VectorCAST、VCAST 或 .tst 时按[路径用例流程](USAGE.md#路径单测)操作。先核对函数、宏配置、路径是否截断和跳转目标，再以函数名、P 编号、完整边序列关联用例。只有核实当前任务句柄后才用 `--self-task-handle`。不要从 `break`、任务 API 名或单一路径推断业务成功。类型化 catch 只作候选分析，不推断 C++ 类型匹配。
+
+未复核的路径在 GTest 保持跳过，在 .tst 只写注释。提供已确认的输入、预期和头文件后用 `--ut-cases` 绑定。记录生成、编译、执行、观测路径四个不同状态，只有真实插桩与断言才可报告实测路径。VectorCAST 环境不可用时写明未导入或未执行。
+
 1. 必须通过 `--validate` 或 `python code2flowchart/scripts/validate.py output/target/target.drawio`。非零退出码先排查；警告逐项核实。`--strict` 可将警告视为失败，`--score` 比较同一张图的不同布局，越低越好。XML 合法不证明语义正确。
 2. 对照源代码逐条追踪首轮不进入、正常一轮、跳转、提前返回和清理路径，只检查真实存在的分支。检查 Start、End 和所有箭头方向，不能凭空添加到 End 的路径。未解析到函数时停止，不交付空图。
 3. 分支直接连到共同的实际步骤或 End，默认所有格式禁止插入黑色圆点、空心圆或隐形占位节点。主线优先从上方进入，旁路从侧面进入，箭头只落在实际目标边界。边编号连续为 `1..N`，核对路径报告、JSON 和其他格式。

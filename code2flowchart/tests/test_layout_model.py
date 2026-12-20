@@ -28,7 +28,7 @@ class LayoutModelTests(unittest.TestCase):
                     default: d(); break;
                 }
                 done();
-                osThreadTerminate(testTaskHandle);
+                osThreadTerminate(osThreadGetId());
             }
         """)
         graph = flow.build_graph(functions)
