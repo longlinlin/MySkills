@@ -22,8 +22,7 @@ class CFlowchart(LanguageSupport):
     def tokenize(self, code: str) -> list[Any]:
         from code2flowchart import CTokenizer
 
-        tokenizer = CTokenizer(code)
-        return list(tokenizer)
+        return CTokenizer(code).tokenize()
 
     def parse(self, tokens: list[Any]) -> list[Any]:
         from code2flowchart import CParser
@@ -36,19 +35,14 @@ class CFlowchart(LanguageSupport):
         functions: list[Any],
         detail_level: str = "full",
     ) -> Any:
-        from code2flowchart import FlowBuilder, FunctionFlow
+        from code2flowchart import build_graph
 
         if not functions:
             raise ValueError("no functions parsed from source")
 
-        target = functions[0]
-        builder = FlowBuilder(target.body, detail_level)
-        builder.build()
-        graph = builder.readout()
-        graph.functions = [FunctionFlow(name=target.name,
-                                         start_id=graph.start_id,
-                                         end_id=graph.end_id)]
-        return graph
+        if detail_level == "full":
+            detail_level = "detailed"
+        return build_graph(functions, detail_level)
 
     def validate_code(self, code: str) -> list[str]:
         warnings: list[str] = []

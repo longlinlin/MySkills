@@ -4,7 +4,7 @@ Use this reference when adjusting the converter or manually reviewing generated 
 
 ## 中文说明
 
-本文件定义使用 draw.io 绘制 C/C++ 函数流程图的设计规范。以可编辑的 `.drawio` 为正式交付文件，PNG、SVG 仅作预览，Mermaid 仅作可选中间产物。目标是让图既能人工阅读，也能追溯回源码控制流。
+本文件定义使用 draw.io 绘制 C/C++ 函数流程图的设计规范。默认交付可编辑的 `.drawio`，PNG、SVG 仅作预览，按需附带 Mermaid 和 PlantUML 源文件。各格式必须能追溯回同一个函数的控制流。
 
 核心原则：
 
@@ -12,7 +12,7 @@ Use this reference when adjusting the converter or manually reviewing generated 
 - `Start` 和 `End` 必须固定命名，函数名放在文件名或报告里，不额外画标题框。
 - 判断条件用菱形，普通语句和函数调用用矩形，输入输出用平行四边形，`return/throw` 用终止形状。
 - `break/continue/goto/return` 必须连到语义正确的目标，不能为了图好看而合并成错误路径。
-- 可见边编号从 1 连续递增，不重复、不跳号；简单合流点的无语义出边不显示编号，也不占用编号。分支含义和路径报告保持一致。
+- 分支直接连接共同的真实目标，不创建黑点、空心圆或隐藏的合流节点。所有边从 1 连续编号，不重复、不跳号，分支含义与路径报告保持一致。
 - 普通流程尽量自上而下，循环回边走左侧，`break/goto` 等退出边走右侧错开通道。
 
 ## 代码转流程图的结构规范
@@ -62,7 +62,7 @@ Use this reference when adjusting the converter or manually reviewing generated 
 | return | 保留返回值及返回节点 -> 函数 End | 否 |
 
 - 初始化只执行一次，循环回边和 continue 不能重新进入初始化。update 按源码原样保留，不擅自替换成 `i++`；update 为空时不画虚假更新节点，正常出口和 continue 直接到条件。cond 省略时不添加条件为假的出口。
-- 正常完成路径与 continue 路径在更新步骤前汇合；条件为假与 break 路径在循环后的公共后续处汇合。这是两组不同的连接目标，不能共用一个合流点。仅一条来路时不强行新增合流圆点。
+- 正常完成与 continue 分别直连同一更新步骤；没有更新则直连循环条件。条件为假和 break 分别直连循环后的首条语句或 End。两组目标不同，均不画合流圆点。
 - 简单的 `if (...) continue/break` 可直接用判断出边标注 `yes continue`、`yes break`，无需额外操作框；复杂跳转保留节点。无论哪种表示，跳转后都不能继续执行被跳过的循环体语句。
 - break 默认连接循环后的代码，而不是函数 End；只有确实没有后续语句时才可到 End。判断顺序完全遵循源码，不能为了套模板把 break 判断移到 continue 判断前。
 - 嵌套时分别记录所属结构：break 指向最近循环或 switch 的出口，continue 指向最近循环的更新/条件。循环内 switch 的 break 不离开循环，switch 内 continue 仍针对所属循环。
@@ -70,7 +70,7 @@ Use this reference when adjusting the converter or manually reviewing generated 
 
 生成或调整后至少核对四条实际存在的路径：首次进入后条件为假、正常完成一轮、命中 continue、命中 break。逐条检查是否经过更新、是否进入正确后续，并核查嵌套跳转目标。仅检查 XML 合法或图形好看不足以验证这些语义；不存在的分支不为测试而补画。
 
-若现有转换器仅画出紧凑循环头，且无法确认 continue 经过更新，则先修正图的连接和更新节点，或明确标记为待修正，不能宣称已符合规则。此处补充的是生成与审查规范，不代表自动转换器的循环实现已同步修改。
+标准模式显式展开三段式 for 的非空初始化与可达更新；循环头的条件为空时使用 `for (;;)` 作为回边目标。概览模式可以压缩没有跳转的循环头。C++ 范围 for 保留原始头部，不捏造更新语句。嵌套循环不能因为含有 return 就自动推断为某种业务重试。
 
 ### 路径与版式规范
 
@@ -107,15 +107,13 @@ Use this reference when adjusting the converter or manually reviewing generated 
 - Standalone or complex `break` and `continue`: highlighted rounded rectangle.
 - `goto`: highlighted process node.
 - Label such as `__end:`: dashed rounded rectangle.
-- Multi-branch merge: a small filled connector circle.
+- A join is not a shape. Connect branches directly to the same real step or End, without a dot or an invisible placeholder.
 
 ## Edges
 
 - Assign visible edge labels consecutive sequence numbers starting at 1, with no duplicates or gaps.
-- Leave the outgoing edge of a simple merge connector unlabeled when it has no semantic text. Keep the connector and edge in the control-flow graph; do not delete them to hide a label.
-- Normalize numbering after deciding which connector labels are omitted, not only in the renderer. Preserve meaningful merge-exit labels such as `loop` or `return` and give them a visible sequence number.
-- Use the same normalized labels in draw.io, optional Mermaid/SVG/PNG, path reports, and analysis. Unlabeled connector edges remain in the graph but contribute no number to path sequences; internal cell IDs need not match visible numbers.
-- Example: if two sequence-only merge exits previously consumed 9 and 13 in a 14-edge diagram, the remaining visible labels must be 1 through 12, not 1 through 14 with gaps.
+- Keep each branch's own label and direction. A common destination does not need an extra edge or number. Preserve loop-back semantics on every route back to the loop header.
+- Use the same edge labels in draw.io, Mermaid, PlantUML, SVG, PNG, path reports, and analysis. Internal cell IDs need not match visible numbers.
 - Append branch text after the sequence number:
   - `yes` and `no` for binary decisions.
   - `case ...` and `default` for switch branches.
@@ -141,9 +139,9 @@ Use this reference when adjusting the converter or manually reviewing generated 
 
 - 图形、文字和连线应作为 draw.io 的可编辑对象保存，不用整张截图代替流程图。
 - 同类节点保持一致的字体、线宽和尺寸基准；长条件按逻辑换行并扩展节点，不能截断源码条件或用过小字体挤入。
-- 合流圆点保持小且无文字，不作为额外处理步骤。入边应清楚汇入，出边连接下一节点；编号和分支标签不得贴住圆点形成“多余节点”的错觉。
+- 所有产物均不画合流符号。主线优先从顶部进入真实节点，旁路可从侧面进入；连线转折处不放箭头或圆点。保留有实际含义的判断、更新、标签和返回节点。
 - 连线采用正交折线，箭头明确落到目标边界。标签放在有足够长度的直线段旁，与节点、圆点、箭头和其他标签留出间隔；必要时使用白色标签背景和偏移。
-- 保留 `yes/no`、`case/default`、`loop`、`break`、`return` 等语义。隐藏简单合流出边编号不能隐藏有意义的分支文字，也不能改变控制流。
+- 保留 `yes/no`、`case/default`、`loop`、`break`、`return` 等语义。分支直连不能隐藏分支文字，也不能改变控制流。
 - 修改已有图时保留未涉及节点、边和标识符，优先局部调整，避免无关布局变化。
 
 交付前逐项检查：
@@ -151,7 +149,7 @@ Use this reference when adjusting the converter or manually reviewing generated 
 1. `.drawio` 可以解析，节点和边可编辑，结构校验无错误；警告逐项复核并说明残留问题。
 2. 对照源码确认条件分支、循环回边、提前退出和公共后续步骤没有丢失或误连。
 3. 收集所有非空边标签的编号，确认排序后恰好为 `1..N`，且每条有语义的边仍有对应标签。
-4. 简单合流出边保持无编号；编号重排同步到本次要求生成的路径报告和分析文件。没有重新生成的旧辅助文件不得声称已同步。
+4. 检查每条边的实际端点，无空白合流节点和多余连接边。编号同步到本次生成的路径报告和分析文件。
 5. 在 draw.io 实际渲染中分别检查全图和局部细节，重点检查合流点、长条件、侧向通道、return 到 End、标签间距和画布裁剪。
 6. 若 draw.io 渲染工具不可用，明确标注只完成 XML/结构检查或替代预览检查，不能把替代预览当作 draw.io 验收结果。
 
@@ -166,7 +164,7 @@ Use this reference when adjusting the converter or manually reviewing generated 
 - 一条边使用 `startArrow=none;endArrow=block;endFill=1`，只在目标端显示箭头。普通控制流使用实线；虚线注释不得冒充实际执行路径。
 - 先通过布局消除交叉，再对无法避免且语义独立的相交连线使用跳线桥，例如 `jumpStyle=arc;jumpSize=8`；`jumpStyle=gap` 是可选断口样式。同一张图保持一致，8 是本项目建议值而非标准要求。
 - 跨越线表示“不连接”：相交处不加实心圆，不拆成公共图节点，也不因几何相交而改变 source/target。跳线桥不能用于隐藏边穿过节点、重叠共线或错误连接。
-- 实际合流表示“连接”：多条边显式指向同一 merge 节点，再由该节点连接公共后续。不要用跳线桥表示合流，也不要只让两条线在坐标上碰到而缺少图连接。
+- 实际合流使用相同的 `target` ID，直接引用公共后续语句。例如 `do/while` 后为 `return state` 时，循环条件的 no 边和 break 边都指向该返回节点。不要用跳线桥或仅靠坐标接触表示合流。
 - 跳线位置避开箭头、折点、节点边界和边标签；必要时移动通道或标签。独立连线长距离共线时应分开侧通道，不能靠跳线桥解决。
 - 在 draw.io 中核实跳线实际显示及上下层关系；Pillow 等替代预览可能不支持 draw.io 跳线样式，不能据此判定跳线失效或已验收。结构检查仍需记录真实交叉，跳线桥不等于几何交叉已消除。
 
@@ -185,7 +183,7 @@ Use this reference when adjusting the converter or manually reviewing generated 
 </mxCell>
 ```
 
-格式与样式依据：[draw.io XML 导出说明](https://www.drawio.com/docs/manual/export/export-to-xml/)、[官方生成样式参考](https://www.drawio.com/docs/reference/diagram-generation/style-reference/)。XML 结构合法、控制流语义正确、实际渲染清楚是三项独立验收要求；添加 XML 样例或规范并不代表转换器已自动应用跳线样式。
+格式与样式依据：[draw.io XML 导出说明](https://www.drawio.com/docs/manual/export/export-to-xml/)、[官方生成样式参考](https://www.drawio.com/docs/reference/diagram-generation/style-reference/)。转换器写入 `jumpStyle=arc;jumpSize=8`，是否可见仍需渲染确认。XML 合法、控制流正确和渲染清楚是三项独立验收要求。
 
 - Keep required root cells `id="0"` and `id="1"` in every `.drawio` file.
 - Never emit self-closing edge cells. Every edge needs `<mxGeometry relative="1" as="geometry" />`.
@@ -206,7 +204,7 @@ Use this reference when adjusting the converter or manually reviewing generated 
 - Infinite `for (;;)` / `while (1)` / `while (true)`: keep the loop node but do not draw a false/no exit. Route only a real terminating statement to End.
 - `while`: test the condition before the body; `yes` enters the body, normal body exit and `continue` return to the condition, and `no` exits. There is no implicit for-style initialization or update.
 - `do while`: draw the body first, then the condition diamond. `yes` loops back to the body; `no` exits.
-- `switch`: use one diamond. Each meaningful case body is an outgoing branch. Remove a top-level trailing `break` instead of drawing a break node. Combine cases with no action into one labeled branch, add `no match` when no `default` exists, align case bodies horizontally, and merge them through one connector.
+- `switch`: use one diamond. Remove a top-level trailing `break` instead of drawing a break node. Group empty cases, add `no match` when there is no `default`, and align case bodies horizontally. Connect only normal exits to the next statement; preserve fallthrough.
 - `break`: exits the nearest loop or switch and connects to the statement after that construct.
 - `continue`: targets the nearest loop's update for `for`, condition for `while`, or trailing condition for `do while`.
 - `goto`: connects directly to the matching label and does not fall through to the next statement.
@@ -232,20 +230,28 @@ Use this reference when adjusting the converter or manually reviewing generated 
 - Treat `std::cout << ...`, `std::cin >> ...`, `std::cerr << ...`, and `std::clog << ...` as input/output nodes.
 - Expect manual review for lambdas, overloaded operators, template-heavy code, and macro-generated functions.
 
-## Mermaid Intermediate
+## 多格式产物与本机渲染
 
-Mermaid is used as a human-readable intermediate representation. Treat `.drawio` as the editable target artifact, and `.svg` / `.png` as previews.
+- 同一次转换传入 `--mermaid --plantuml`，不重新解析文本图来推断控制流。对照节点 ID、每条边的源和目标、可见编号和语义标签；不要求坐标或外观完全相同。
+- Mermaid 使用 `flowchart TD`，标签加引号，按[官方转义规则](https://mermaid.js.org/syntax/flowchart.html)处理特殊字符。保留数组下标、复合条件、字符串和模板符号，禁止用替换括号的方式绕过语法错误。
+- PlantUML 采用[官方 DOT 模式](https://plantuml.com/dot)，在 `@startuml` 内使用 `digraph` 表示任意有向控制流，保留 goto、贯穿和回边。这是代码流程图，不是 UML 活动图。渲染需要支持 DOT 的 PlantUML 环境。
+- 先检查 PATH 中的 `draw.io` / `drawio`、`mmdc`、`plantuml` 或 Java 和本机 JAR。可用已知的绝对路径，不在共享脚本中写死机器路径。仅渲染本地可信文件；不要把源码、图或包含图内容的 URL 提交给在线服务。
 
-- Use Mermaid only as an intermediate/debug artifact, not as the final answer for this skill.
-- Keep Mermaid flow direction top-to-bottom for function control flow.
-- Use decision nodes for source decisions and quote labels that contain special characters such as `:`, `()`, `[]`, or comparison operators.
-- Preserve branch labels such as `yes`, `no`, `case`, `loop`, `return`, and `goto` so the Mermaid file remains traceable to the `.drawio` edge numbering.
+在目标函数输出目录中，用工具实际安装路径替换下列命令名或 JAR 路径：
+
+```bash
+draw.io -x -f png -b 20 -o target.drawio.png target.drawio
+mmdc -i target.mmd -o target.mermaid.svg
+java -DPLANTUML_SECURITY_PROFILE=SECURE -jar plantuml.jar -charset UTF-8 -tsvg -failfast2 target.puml
+```
+
+PlantUML 默认写入同名 SVG，若已存在脚本预览，请用 `-o` 指定单独的输出目录。若 mmdc 缺少浏览器，可用 `-p` 指定本机 Puppeteer JSON 配置（`executablePath` 为已安装的 Chrome 或 Edge 路径）。检查退出码、文件是否为本次新生成、内容非空且没有语法错误图。没有工具时只说明生成了源文件，不能宣称渲染成功。
 
 ## Path Sequences
 
 The converter writes `.paths.md` with function-level path sequences.
 
-- A path is a complete Start-to-End traversal represented by its visible edge numbers. Unlabeled merge connectors are traversed but omitted from the numeric sequence.
+- A path is a complete Start-to-End traversal represented by its edge numbers. Routes back to the same loop header share the one-iteration limit.
 - Example shape: `1-2-3-5`.
 - The path list is useful for branch coverage, test-case planning, and checking that generated lines are traceable.
 - Loops are represented with zero-iteration and one-iteration style paths. Infinite repeated loop paths are intentionally not expanded.
@@ -262,7 +268,7 @@ python code2flowchart/scripts/validate.py output/<fn>/<fn>.drawio --strict # gat
 
 The validator checks / 校验项：duplicate IDs / 重复ID, reserved ID reuse / 保留ID复用, dangling edge endpoints / 悬空边端点, broken parent references / 父引用断裂, missing/invalid geometry / 缺少几何体, negative-y position (above canvas) / y负坐标, non-positive size / 非正尺寸, sibling overlap / 兄弟节点重叠, edge-through-vertex routing / 边穿过顶点, and edge-edge crossings / 边边交叉.
 
-Geometry checks for edge routing only apply to edges with explicit `<Array as="points">` waypoints — auto-routed edges are not geometry-checked, so warnings are free of false positives. / 几何检查仅适用于带有显式航点的边；自动路由的边不检查，因此警告零误报。
+几何检查仅覆盖显式航点，按节点外接矩形估算。自动路由、标签遮挡、跳线桥和共享线段需人工复核。交叉警告不等于实际合流，零警告也不等于布局无误。
 
 **Readability score / 可读性评分：** weighted sum of / 加权和 `20×through_vertex + 10×crossings + 5×overlaps`. Lower is better / 越低越好. Useful for comparing layout variants of the same graph / 用于比较同一图的布局变体.
 

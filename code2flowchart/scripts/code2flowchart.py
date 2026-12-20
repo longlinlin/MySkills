@@ -23,7 +23,6 @@ import re
 import subprocess
 import sys
 import textwrap
-import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
@@ -131,6 +130,7 @@ class Statement:
     else_body: list["Statement"] = field(default_factory=list)
     cases: list[tuple[str, list["Statement"]]] = field(default_factory=list)
     line: int = 0
+    for_parts: tuple[str, str, str] | None = None
 
 
 @dataclass
@@ -139,6 +139,8 @@ class Function:
     header: str
     body: list[Statement]
     line: int
+    end_line: int = 0
+    conditional_lines: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -151,6 +153,7 @@ class Node:
     w: float
     h: float
     function: str = ""
+    forward_inputs: int = 0
 
 
 @dataclass
@@ -197,6 +200,7 @@ class CTokenizer:
         self.code = code
         self.i = 0
         self.line = 1
+        self.conditional_lines: list[int] = []
 
     def tokenize(self) -> list[Token]:
         tokens: list[Token] = []
@@ -276,6 +280,8 @@ class CTokenizer:
             self.i += 1
 
     def _skip_preprocessor(self) -> None:
+        if re.match(r"#\s*(?:if|ifdef|ifndef|elif|else)\b", self.code[self.i:self.i + 64]):
+            self.conditional_lines.append(self.line)
         escaped = False
         while self.i < len(self.code):
             ch = self.code[self.i]
@@ -361,7 +367,8 @@ class CParser:
                 sub = CParser(body_tokens)
                 body = sub.parse_block(stop_at_case=False)
                 functions.append(
-                    Function(self._function_name(name_idx), header, body, self.tokens[name_idx].line)
+                    Function(self._function_name(name_idx), header, body, self.tokens[name_idx].line,
+                             end_line=self.tokens[end].line)
                 )
                 i = end + 1
                 continue
@@ -436,9 +443,20 @@ class CParser:
     def parse_loop(self, kind: str) -> Statement:
         line = self.current().line
         self.i += 1
+        header_start = self.i + 1
         cond = self.read_parenthesized()
+        parts = None
+        if kind == "for":
+            # 在原始词法单元中找顶层分号，避免拆开字符串、嵌套表达式和范围 for。
+            header = CParser(self.tokens[header_start:self.i - 1])
+            init = header.read_until(";")
+            if header.consume(";"):
+                condition = header.read_until(";")
+                if header.consume(";"):
+                    update = header.tokens[header.i:]
+                    parts = (compact_tokens(init), compact_tokens(condition), compact_tokens(update))
         body = to_body(self.parse_statement())
-        return Statement(kind, label=f"{kind} ({cond})", body=body, line=line)
+        return Statement(kind, label=f"{kind} ({cond})", body=body, line=line, for_parts=parts)
 
     def parse_do_while(self) -> Statement:
         line = self.current().line
@@ -719,8 +737,6 @@ def display_flow_label(label: str) -> str:
         message = message.replace("\\r", "").replace("\\n", "")
         message = re.sub(r"%[-+ #0]*\d*(?:\.\d+)?(?:hh|h|ll|l|j|z|t|L)?[diuoxXfFeEgGaAcsp]", "[value]", message)
         message = re.sub(r"\s+", " ", message).strip()
-        if level == "TRACE_ERROR" and "FAIL after" in message:
-            return "ERROR: Apply failed after retry limit"
         return f"{level}: {message}"
 
     assignment_call = re.match(
@@ -809,6 +825,8 @@ class FlowGraph:
         if label:
             edge_label += f" {label}"
         self.edges.append(Edge(source, target, edge_label, backward))
+        if not backward:
+            self.node(target).forward_inputs += 1
 
     def connect(self, exits: list[ExitRef], target: str) -> None:
         for ref in exits:
@@ -822,11 +840,12 @@ class FlowGraph:
 
 
 def size_for(kind: str, label: str) -> tuple[float, float]:
-    if kind == "merge":
-        return 14, 14
     lines = node_label_lines(kind, label)
     width = max(130, 8 * max((len(line) for line in lines), default=8) + 34)
     if kind in {"decision", "switch"}:
+        # 多行时上下两端可用宽度变窄，给菱形斜边留出额外空间。
+        if len(lines) > 1:
+            return max(260, width * 1.4), max(116, 40 * len(lines) + 36)
         return max(width, 220), max(86, 22 * len(lines) + 28)
     if kind in {"terminator", "return"}:
         return max(120, width), 62
@@ -847,7 +866,7 @@ def wrap_label(label: str, width: int | None = None) -> list[str]:
         if width is None:
             lines.append(text)
         else:
-            lines.extend(textwrap.wrap(text, width=width, break_long_words=True) or [""])
+            lines.extend(textwrap.wrap(text, width=width, break_long_words=False, break_on_hyphens=False) or [""])
     return lines or [""]
 
 
@@ -872,33 +891,27 @@ def single_jump_statement(statements: list[Statement]) -> Statement | None:
     return None
 
 
-def is_infinite_loop(label: str) -> bool:
-    compact = re.sub(r"\s+", "", label).lower()
-    return compact in {"for(;;)", "while(1)", "while(true)"}
+def loop_condition_value(stmt: Statement) -> bool | None:
+    """只判断显式常量，宏和其他表达式仍由源码审查确认。"""
+    if stmt.for_parts is not None:
+        condition = stmt.for_parts[1]
+        if not condition:
+            return True
+    elif stmt.kind in {"while", "do_while"}:
+        condition = stmt.label.removeprefix("while (").removesuffix(")").strip()
+    else:
+        return None
+    if condition in {"1", "true"}:
+        return True
+    if condition in {"0", "false"}:
+        return False
+    return None
 
 
 def without_trailing_break(statements: list[Statement]) -> tuple[list[Statement], bool]:
     if statements and statements[-1].kind == "break":
         return statements[:-1], True
     return statements, False
-
-
-def statement_descendants(statements: list[Statement]) -> Iterable[Statement]:
-    for stmt in statements:
-        yield stmt
-        yield from statement_descendants(stmt.body)
-        yield from statement_descendants(stmt.else_body)
-        for _, case_body in stmt.cases:
-            yield from statement_descendants(case_body)
-
-
-def complex_retry_loop_return(statements: list[Statement]) -> Statement | None:
-    """Return the success return for a deeply nested retry loop, if present."""
-    descendants = list(statement_descendants(statements))
-    has_nested_loop = any(stmt.kind in {"for", "while", "do_while"} for stmt in descendants)
-    if not has_nested_loop:
-        return None
-    return next((stmt for stmt in descendants if stmt.kind == "return"), None)
 
 
 class FlowBuilder:
@@ -922,11 +935,15 @@ class FlowBuilder:
     def build_sequence(
         self, statements: list[Statement], incoming: list[ExitRef], x: float, y: float
     ) -> tuple[list[ExitRef], float]:
-        statements = collapse_setup_statements(statements)
+        if self.detail_level != "detailed":
+            statements = collapse_setup_statements(statements)
         normal = [ref for ref in incoming if ref.kind == "normal"]
         carried: list[ExitRef] = [ref for ref in incoming if ref.kind != "normal"]
         cur_y = y
         for stmt in statements:
+            # 终止路径后不能凭空恢复顺序流；标签仍可能从其他位置跳入。
+            if not normal and not any(item.kind == "label" for item in statement_iter([stmt])):
+                continue
             if stmt.kind == "label":
                 matched: list[ExitRef] = []
                 remaining: list[ExitRef] = []
@@ -937,26 +954,13 @@ class FlowBuilder:
                         remaining.append(ref)
                 carried = remaining
                 normal = normal + matched
-            if len(normal) > 1:
-                normal, cur_y = self.merge_normal_exits(normal, x, cur_y)
+            # 多个正常出口直接连接下一条实际语句，不插入空白合流节点。
             exits, cur_y = self.build_statement(stmt, normal, x, cur_y)
             normal = [e for e in exits if e.kind == "normal"]
             carried.extend(e for e in exits if e.kind != "normal")
             if not normal:
                 cur_y += self.Y_GAP / 2
         return normal + carried, cur_y
-
-    def merge_normal_exits(
-        self, incoming: list[ExitRef], x: float, y: float
-    ) -> tuple[list[ExitRef], float]:
-        """Merge branch fall-throughs before resuming the dominant spine."""
-        source_bottom = max(
-            self.g.node(ref.node_id).y + self.g.node(ref.node_id).h for ref in incoming
-        )
-        merge_y = max(y - 55, source_bottom + 25)
-        merge = self.g.add_node("merge", "", x, merge_y, self.function)
-        self.g.connect(incoming, merge)
-        return [ExitRef(merge)], max(y, merge_y + 45)
 
     def build_statement(
         self, stmt: Statement, incoming: list[ExitRef], x: float, y: float
@@ -1024,9 +1028,9 @@ class FlowBuilder:
             return [
                 ExitRef(cond, normal_label),
                 ExitRef(cond, jump_label, kind=simple_then_jump.kind),
-            ], y + self.Y_GAP
-        if simple_then_jump is not None and stmt.else_body:
-            branch_y = y + self.Y_GAP
+            ], self.next_y_after(cond)
+        if simple_then_jump is not None and stmt.else_body and simple_else_jump is None:
+            branch_y = self.next_y_after(cond)
             else_exits, else_y = self.build_sequence(
                 stmt.else_body, [ExitRef(cond, "no")], x + self.X_GAP / 2, branch_y
             )
@@ -1037,23 +1041,41 @@ class FlowBuilder:
             return [
                 ExitRef(cond, f"yes {simple_then_jump.kind}", kind=simple_then_jump.kind),
                 ExitRef(cond, f"no {simple_else_jump.kind}", kind=simple_else_jump.kind),
-            ], y + self.Y_GAP
+            ], self.next_y_after(cond)
         branch_y = self.next_y_after(cond)
         if not stmt.body and stmt.else_body:
             else_exits, else_y = self.build_sequence(
                 stmt.else_body, [ExitRef(cond, "no")], x, branch_y
             )
             return [ExitRef(cond, "yes")] + else_exits, max(else_y, branch_y) + 20
-        # Keep a one-sided if on the vertical spine. Reserve left/right
-        # placement only when an else branch needs its own column.
+        # 普通单分支沿主轴布置，双分支并排。
         then_x = x - self.X_GAP / 2 if stmt.else_body else x
+        if not stmt.else_body and stmt.body and stmt.body[-1].kind in {"goto", "return", "throw", "terminate"}:
+            # 提前退出放到侧面，让正常的 no 路径沿主轴向下。
+            if x < self.g.node(self.end_id).x:
+                then_x = x - self.X_GAP
+            else:
+                then_x = x + self.X_GAP
+        then_start = len(self.g.nodes)
         then_exits, then_y = self.build_sequence(
             stmt.body, [ExitRef(cond, "yes")], then_x, branch_y
         )
         if stmt.else_body:
+            else_start = len(self.g.nodes)
             else_exits, else_y = self.build_sequence(
                 stmt.else_body, [ExitRef(cond, "no")], x + self.X_GAP / 2, branch_y
             )
+            # 按分支实际宽度留出走线间距，长条件和嵌套分支不能共用固定列宽。
+            left = self.g.nodes[then_start:else_start]
+            right = self.g.nodes[else_start:]
+            if left and right:
+                gap = min(n.x - n.w / 2 for n in right) - max(n.x + n.w / 2 for n in left)
+                if gap < 90:
+                    shift = (90 - gap) / 2
+                    for node in left:
+                        node.x -= shift
+                    for node in right:
+                        node.x += shift
         else:
             else_exits, else_y = [ExitRef(cond, "no")], branch_y
         return then_exits + else_exits, max(then_y, else_y, branch_y) + 20
@@ -1061,79 +1083,54 @@ class FlowBuilder:
     def build_loop(
         self, stmt: Statement, incoming: list[ExitRef], x: float, y: float
     ) -> tuple[list[ExitRef], float]:
-        success_return = complex_retry_loop_return(stmt.body)
-        if success_return is not None and self.detail_level != "detailed":
-            return self.build_compact_retry_loop(stmt, success_return, incoming, x, y)
-        cond = self.g.add_node("decision", stmt.label, x, y, self.function)
+        condition = stmt.label
+        update = ""
+        constant = loop_condition_value(stmt)
+        if stmt.for_parts is not None:
+            # 概览模式仅压缩没有跳转的循环头，不按循环嵌套深度猜测业务含义。
+            expand = self.detail_level != "overview" or constant is not None
+            if not expand:
+                expand = any(s.kind in {"break", "continue"} for s in statement_iter(stmt.body))
+            if expand:
+                init, condition, update = stmt.for_parts
+                if init:
+                    start = self.g.add_node("expr", init, x, y, self.function)
+                    self.g.connect(incoming, start)
+                    incoming = [ExitRef(start)]
+                    y = self.next_y_after(start)
+                if not condition:
+                    condition = "for (;;)"
+
+        cond = self.g.add_node("decision", condition, x, y, self.function)
         self.g.connect(incoming, cond)
-        infinite = is_infinite_loop(stmt.label)
-        enter_label = "enter" if infinite else "yes"
+        if constant is False:
+            return [ExitRef(cond, "no")], self.next_y_after(cond)
+        enter = "enter" if constant is True else "yes"
         body_exits, body_y = self.build_sequence(
-            stmt.body, [ExitRef(cond, enter_label)], x, self.next_y_after(cond)
+            stmt.body, [ExitRef(cond, enter)], x, self.next_y_after(cond)
         )
-        after_loop = [] if infinite else [ExitRef(cond, "no")]
-        has_break_exit = False
-        loop_sources: list[ExitRef] = []
+        after_loop = [] if constant is True else [ExitRef(cond, "no")]
+        loop_sources = []
         for ref in body_exits:
             if ref.kind in {"normal", "continue"}:
                 loop_sources.append(ref)
             elif ref.kind == "break":
-                has_break_exit = True
                 after_loop.append(ExitRef(ref.node_id, ref.label or "break"))
             else:
                 after_loop.append(ref)
-        if len(loop_sources) == 1:
-            ref = loop_sources[0]
-            loop_label = " ".join(part for part in (ref.label, "loop") if part)
-            self.g.add_edge(ref.node_id, cond, loop_label, backward=True)
-        elif loop_sources:
-            source_bottom = max(
-                self.g.node(ref.node_id).y + self.g.node(ref.node_id).h for ref in loop_sources
-            )
-            merge = self.g.add_node("merge", "", x, source_bottom + 28, self.function)
-            self.g.connect(loop_sources, merge)
-            self.g.add_edge(merge, cond, "loop", backward=True)
-        exit_padding = 90 if has_break_exit else 0
-        return after_loop, max(body_y, y + self.Y_GAP * 2) + exit_padding
 
-    def build_compact_retry_loop(
-        self,
-        stmt: Statement,
-        success_return: Statement,
-        incoming: list[ExitRef],
-        x: float,
-        y: float,
-    ) -> tuple[list[ExitRef], float]:
-        """Render deeply nested write/read retries as a readable subflow."""
-        cond = self.g.add_node("decision", stmt.label, x, y, self.function)
-        self.g.connect(incoming, cond)
-        cycle = self.g.add_node(
-            "expr",
-            "Send target power and verify readback\n(with nested read retries)",
-            x,
-            self.next_y_after(cond),
-            self.function,
-        )
-        self.g.add_edge(cond, cycle, "yes")
-        verified = self.g.add_node(
-            "decision",
-            "Target power verified?",
-            x,
-            self.next_y_after(cycle),
-            self.function,
-        )
-        self.g.add_edge(cycle, verified)
-        returned = self.g.add_node(
-            "return",
-            success_return.label,
-            x,
-            self.next_y_after(verified),
-            self.function,
-        )
-        self.g.add_edge(verified, returned, "yes")
-        self.g.add_edge(returned, self.end_id, "return")
-        self.g.add_edge(verified, cond, "no loop", backward=True)
-        return [ExitRef(cond, "no")], self.next_y_after(returned) + 20
+        # 正常路径和 continue 共用一次更新；break 只与循环出口合流。
+        if loop_sources and update:
+            step = self.g.add_node("expr", update, x, body_y, self.function)
+            self.g.connect(loop_sources, step)
+            loop_sources = [ExitRef(step)]
+            body_y = self.next_y_after(step)
+        for ref in loop_sources:
+            loop_label = (ref.label + " loop").strip()
+            self.g.add_edge(ref.node_id, cond, loop_label, backward=True)
+        if any(ref.kind == "break" for ref in body_exits):
+            body_y += 90
+        return after_loop, max(body_y, y + self.Y_GAP * 2)
 
     def build_do_while(
         self, stmt: Statement, incoming: list[ExitRef], x: float, y: float
@@ -1141,94 +1138,96 @@ class FlowBuilder:
         do_node = self.g.add_node("expr", "do", x, y, self.function)
         self.g.connect(incoming, do_node)
         body_exits, body_y = self.build_sequence(stmt.body, [ExitRef(do_node)], x, self.next_y_after(do_node))
-        cond = self.g.add_node("decision", stmt.label, x, max(body_y, self.next_y_after(do_node)), self.function)
-        after_loop = [ExitRef(cond, "no")]
-        has_break_exit = False
-        loop_sources: list[ExitRef] = []
+        after_loop = []
+        loop_sources = []
         for ref in body_exits:
             if ref.kind in {"normal", "continue"}:
                 loop_sources.append(ref)
             elif ref.kind == "break":
-                has_break_exit = True
                 after_loop.append(ExitRef(ref.node_id, ref.label or "break"))
             else:
                 after_loop.append(ref)
-        if len(loop_sources) == 1:
-            self.g.add_edge(loop_sources[0].node_id, cond, loop_sources[0].label)
-        elif loop_sources:
-            source_bottom = max(
-                self.g.node(ref.node_id).y + self.g.node(ref.node_id).h for ref in loop_sources
-            )
-            merge = self.g.add_node("merge", "", x, source_bottom + 28, self.function)
-            self.g.connect(loop_sources, merge)
-            self.g.add_edge(merge, cond)
-        self.g.add_edge(cond, do_node, "yes", backward=True)
-        return after_loop, cond_y_after(self.g.node(cond)) + (110 if has_break_exit else 40)
+
+        # 所有路径都已退出时，尾部判断不可达，不应再生成回边。
+        if not loop_sources:
+            return after_loop, body_y
+        cond = self.g.add_node("decision", stmt.label, x, body_y, self.function)
+        self.g.connect(loop_sources, cond)
+        constant = loop_condition_value(stmt)
+        if constant is not False:
+            self.g.add_edge(cond, do_node, "yes", backward=True)
+        if constant is not True:
+            after_loop.append(ExitRef(cond, "no"))
+        return after_loop, cond_y_after(self.g.node(cond)) + 40
 
     def build_switch(
         self, stmt: Statement, incoming: list[ExitRef], x: float, y: float
     ) -> tuple[list[ExitRef], float]:
         sw = self.g.add_node("switch", stmt.label, x, y, self.function)
         self.g.connect(incoming, sw)
+        branch_y = self.next_y_after(sw) + 60
         if not stmt.cases:
-            return [ExitRef(sw)], y + self.Y_GAP
-        merge_sources: list[ExitRef] = []
-        carried: list[ExitRef] = []
-        direct_labels: list[str] = []
-        case_count = len(stmt.cases)
-        start_x = x - self.X_GAP * (case_count - 1) / 2
-        max_y = y + self.Y_GAP
-        has_default = False
-        pending_labels: list[str] = []
-        for idx, (case_label, body) in enumerate(stmt.cases):
-            has_default = has_default or case_label == "default"
-            body_without_break, trailing_break = without_trailing_break(body)
-            labels = pending_labels + [case_label]
-            if not body and not trailing_break:
-                pending_labels = labels
-                continue
-            pending_labels = []
-            branch_label = " / ".join(labels)
-            case_x = start_x + idx * self.X_GAP
-            case_exits, case_y = self.build_sequence(
-                body_without_break,
-                [ExitRef(sw, branch_label)],
-                case_x,
-                y + self.Y_GAP,
-            )
-            for ref in case_exits:
-                if ref.kind in {"normal", "break"}:
-                    if ref.node_id == sw:
-                        direct_labels.append(ref.label)
-                    else:
-                        merge_sources.append(ExitRef(ref.node_id))
-                else:
-                    carried.append(ref)
-            max_y = max(max_y, case_y)
-        if pending_labels:
-            direct_labels.append(" / ".join(pending_labels))
-        if not has_default:
-            direct_labels.append("no match")
+            return [ExitRef(sw, "no match")], branch_y
 
-        if direct_labels:
-            display_labels = [
-                label.removeprefix("case ") for label in direct_labels
-            ]
-            direct_x = start_x
-            direct_node = self.g.add_node(
-                "expr",
-                "No case action: " + " / ".join(display_labels),
-                direct_x,
-                y + self.Y_GAP,
-                self.function,
-            )
-            self.g.add_edge(sw, direct_node, "no action")
-            merge_sources.append(ExitRef(direct_node))
-            max_y = max(max_y, self.g.node(direct_node).y + self.g.node(direct_node).h + 20)
-        merge_y = max_y + 25
-        merge = self.g.add_node("merge", "", x, merge_y, self.function)
-        self.g.connect(merge_sources, merge)
-        return [ExitRef(merge)] + carried, merge_y + self.Y_GAP / 2
+        # 连续空标签共享同一入口；有实际语句的 case 仍需保留贯穿关系。
+        branches = []
+        labels = []
+        for case_label, body in stmt.cases:
+            labels.append(case_label)
+            if body:
+                branches.append((" / ".join(labels), body))
+                labels = []
+        if labels:
+            branches.append((" / ".join(labels), []))
+
+        empty_cases = []
+        for label, body in branches:
+            if not body or (len(body) == 1 and body[0].kind == "break"):
+                empty_cases.append(label)
+        columns = len(branches) - len(empty_cases) + int(bool(empty_cases))
+        normal = []
+        carried = []
+        fallthrough = []
+        max_y = branch_y
+        start_x = x - self.X_GAP * (columns - 1) / 2
+        column = 0
+        for idx, (label, body) in enumerate(branches):
+            statements, trailing_break = without_trailing_break(body)
+            if not statements:
+                # 贯穿到空分支时在这里退出，不应误入再下一个有操作的分支。
+                normal.extend(fallthrough)
+                fallthrough = []
+                continue
+            case_x = start_x + column * self.X_GAP
+            column += 1
+            case_start = max_y if fallthrough else branch_y
+            entrances = [ExitRef(sw, label)] + fallthrough
+            exits, case_y = self.build_sequence(statements, entrances, case_x, case_start)
+            max_y = max(max_y, case_y)
+            fallthrough = []
+            for ref in exits:
+                if ref.kind == "break":
+                    normal.append(ExitRef(ref.node_id, ref.label or "break"))
+                elif ref.kind != "normal":
+                    carried.append(ref)
+                elif trailing_break or idx == len(branches) - 1:
+                    normal.append(ref)
+                else:
+                    fallthrough.append(ExitRef(ref.node_id, (ref.label + " fallthrough").strip()))
+
+        if empty_cases:
+            # 合并等价的空分支并单独占一列，保留每个 case 的名称。
+            text = "No case action:\n" + "\n".join(empty_cases)
+            empty = self.g.add_node("expr", text, start_x + column * self.X_GAP, branch_y, self.function)
+            self.g.add_edge(sw, empty, "no action")
+            normal.append(ExitRef(empty))
+            max_y = max(max_y, self.next_y_after(empty))
+        if not any(label == "default" for label, _ in stmt.cases):
+            normal.append(ExitRef(sw, "no match"))
+        # 给各分支连到公共后续节点的水平线留出空间。
+        if len(normal) > 1:
+            max_y += 80
+        return normal + carried, max_y
 
     def build_try(
         self, stmt: Statement, incoming: list[ExitRef], x: float, y: float
@@ -1257,8 +1256,11 @@ def cond_y_after(node: Node) -> float:
 
 def parse_source(path: Path) -> list[Function]:
     code = path.read_text(encoding="utf-8", errors="replace")
-    tokens = CTokenizer(code).tokenize()
-    return CParser(tokens).parse_functions()
+    tokenizer = CTokenizer(code)
+    functions = CParser(tokenizer.tokenize()).parse_functions()
+    for fn in functions:
+        fn.conditional_lines = [line for line in tokenizer.conditional_lines if fn.line <= line <= fn.end_line]
+    return functions
 
 
 def build_graph(functions: list[Function], detail_level: str = "standard") -> FlowGraph:
@@ -1274,47 +1276,27 @@ def build_graph(functions: list[Function], detail_level: str = "standard") -> Fl
         start_y = 40.0
         start = graph.add_node("terminator", "Start", x_offset, start_y, fn.name)
         end = graph.add_node("terminator", "End", x_offset, start_y, fn.name)
+        body_start = len(graph.nodes)
         graph.functions.append(FunctionFlow(fn.name, start, end))
         builder = FlowBuilder(graph, end, fn.name, detail_level)
         exits, next_y = builder.build_sequence(fn.body, [ExitRef(start)], x_offset, start_y + 120)
         end_y = max(next_y + 20, graph.max_y + 50)
         graph.set_node_position(end, x_offset, end_y)
+        # 向后跳转、跨分支跳转在顺序构建时还没有匹配，统一在本函数内解析。
+        labels = {node.label[:-1]: node for node in graph.nodes[body_start:] if node.kind == "label"}
         for ref in exits:
             if ref.kind == "normal":
                 graph.add_edge(ref.node_id, end, ref.label)
-        terminal_edges = [
-            edge
-            for edge in graph.edges
-            if edge.target == end
-            and graph.node(edge.source).function == fn.name
-            and re.search(r"\b(return|throw|terminate)\b", edge.label)
-        ]
-        if len(terminal_edges) > 1:
-            terminal_merge = graph.add_node("merge", "", x_offset, end_y - 42, fn.name)
-            for edge in terminal_edges:
-                edge.target = terminal_merge
-            graph.add_edge(terminal_merge, end, "return")
+            elif ref.kind.startswith("goto:"):
+                name = ref.kind.removeprefix("goto:")
+                target = labels.get(name)
+                if target is None:
+                    raise ValueError(f"{fn.name}: unresolved goto label: {name}")
+                source = graph.node(ref.node_id)
+                graph.add_edge(source.id, target.id, "goto", backward=target.y <= source.y)
         x_offset += 720
-    normalize_edge_labels(graph)
     assign_route_lanes(graph)
     return graph
-
-
-def semantic_edge_label(label: str) -> str:
-    return re.sub(r"^\d+\s*", "", label).strip()
-
-
-def normalize_edge_labels(graph: FlowGraph) -> None:
-    edge_no = 0
-    for edge in graph.edges:
-        semantic_label = semantic_edge_label(edge.label)
-        if graph.node(edge.source).kind == "merge" and not semantic_label:
-            edge.label = ""
-            continue
-        edge_no += 1
-        edge.label = str(edge_no)
-        if semantic_label:
-            edge.label += f" {semantic_label}"
 
 
 def write_mermaid(graph: FlowGraph, path: Path) -> None:
@@ -1322,24 +1304,48 @@ def write_mermaid(graph: FlowGraph, path: Path) -> None:
     for node in graph.nodes:
         label = mermaid_escape(node.label)
         if node.kind in {"terminator", "return"}:
-            lines.append(f"    {node.id}([{label}])")
-        elif node.kind == "merge":
-            lines.append(f"    {node.id}(( ))")
+            lines.append(f'    {node.id}(["{label}"])')
         elif node.kind in {"decision", "switch"}:
-            lines.append(f"    {node.id}{{{label}}}")
+            lines.append(f'    {node.id}{{"{label}"}}')
         elif node.kind == "io":
-            lines.append(f"    {node.id}[/{label}/]")
+            lines.append(f'    {node.id}[/"{label}"/]')
         else:
-            lines.append(f"    {node.id}[{label}]")
+            lines.append(f'    {node.id}["{label}"]')
     for edge in graph.edges:
         label = mermaid_escape(edge.label)
-        arrow = f"|{label}| " if label else ""
+        arrow = f'|"{label}"| ' if label else ""
         lines.append(f"    {edge.source} --> {arrow}{edge.target}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def mermaid_escape(value: str) -> str:
-    return value.replace('"', "'").replace("[", "(").replace("]", ")").replace("{", "(").replace("}", ")")
+    # 保留数组下标和字符串语义，防止条件中的竖线被当成边标签分隔符。
+    text = re.sub(r'[#"<>&|\x60]', lambda m: f"#{ord(m.group())};", value)
+    return text.replace("\n", "<br/>")
+
+
+def write_plantuml(graph: FlowGraph, path: Path) -> None:
+    """使用 PlantUML 的 DOT 模式保留跨分支跳转、回边及共享出口。"""
+    shapes = {
+        "terminator": "ellipse", "return": "ellipse", "decision": "diamond",
+        "switch": "diamond", "io": "parallelogram",
+    }
+    lines = [
+        "@startuml", "digraph flow {",
+        "  graph [rankdir=TB, nodesep=0.45, ranksep=0.5];",
+        '  node [fontname="Arial", fontsize=12, margin="0.16,0.10"];',
+        '  edge [fontname="Arial", fontsize=11, arrowsize=0.75];',
+    ]
+    for node in graph.nodes:
+        shape = shapes.get(node.kind, "box")
+        label = json.dumps(node.label, ensure_ascii=False)
+        lines.append(f"  {node.id} [shape={shape}, label={label}];")
+    for edge in graph.edges:
+        label = json.dumps(edge.label, ensure_ascii=False)
+        constraint = ", constraint=false" if edge.backward else ""
+        lines.append(f"  {edge.source} -> {edge.target} [label={label}{constraint}];")
+    lines.extend(["}", "@enduml"])
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def write_drawio(graph: FlowGraph, path: Path) -> None:
@@ -1370,12 +1376,15 @@ def write_drawio(graph: FlowGraph, path: Path) -> None:
     ET.SubElement(root, "mxCell", {"id": "0"})
     ET.SubElement(root, "mxCell", {"id": "1", "parent": "0"})
     for node in graph.nodes:
+        label = node.label
+        if node.kind in {"decision", "switch"}:
+            label = "\n".join(node_label_lines(node.kind, label))
         cell = ET.SubElement(
             root,
             "mxCell",
             {
                 "id": node.id,
-                "value": node.label,
+                "value": label,
                 "style": drawio_style(node.kind),
                 "parent": "1",
                 "vertex": "1",
@@ -1411,6 +1420,14 @@ def write_drawio(graph: FlowGraph, path: Path) -> None:
         if edge.backward or side_routed_edge(graph, edge):
             geom_attrs["x"] = "-0.85"
             geom_attrs["y"] = "-12"
+        elif graph.node(edge.source).kind == "switch" or graph.node(edge.target).forward_inputs > 1:
+            # 标签靠近各自分支的独立线段，避免在公共水平线上重叠。
+            length = sum(math.dist(a, b) for a, b in zip(points, points[1:]))
+            bias = max(0, 1 - 48 / max(1, length))
+            if graph.node(edge.source).kind == "switch":
+                geom_attrs["x"] = f"{bias:.4f}"
+            else:
+                geom_attrs["x"] = f"{-bias:.4f}"
         geom = ET.SubElement(cell, "mxGeometry", geom_attrs)
         if len(points) > 2:
             arr = ET.SubElement(geom, "Array", {"as": "points"})
@@ -1421,8 +1438,6 @@ def write_drawio(graph: FlowGraph, path: Path) -> None:
 
 
 def drawio_style(kind: str) -> str:
-    if kind == "merge":
-        return "ellipse;whiteSpace=wrap;html=1;fillColor=#333333;strokeColor=#333333;"
     if kind in {"terminator", "return"}:
         return "ellipse;whiteSpace=wrap;html=1;"
     if kind in {"decision", "switch"}:
@@ -1441,11 +1456,17 @@ def drawio_style(kind: str) -> str:
 
 
 def drawio_edge_style(graph: FlowGraph, edge: Edge) -> str:
-    style = "edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;labelBackgroundColor=#ffffff;"
+    style = (
+        "edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;"
+        "startArrow=none;endArrow=block;endFill=1;jumpStyle=arc;jumpSize=8;labelBackgroundColor=#ffffff;"
+    )
     if edge.backward:
         return style + "exitX=0;exitY=0.5;entryX=0;entryY=0.5;"
     if side_routed_edge(graph, edge):
         side = route_side(graph, edge)
+        if graph.node(edge.target).forward_inputs > 1:
+            anchor = 0 if side < 0 else 1
+            return style + f"exitX={anchor};exitY=0.5;entryX={anchor};entryY=0.5;"
         if side < 0:
             return style + "exitX=0;exitY=0.5;entryX=0.5;entryY=0;"
         return style + "exitX=1;exitY=0.5;entryX=0.5;entryY=0;"
@@ -1499,9 +1520,7 @@ def svg_node(node: Node) -> str:
     elif node.kind in {"break", "continue"}:
         fill = "#fff2cc"
         stroke = "#d6b656"
-    if node.kind == "merge":
-        shape = f'<ellipse cx="{node.x:.1f}" cy="{y + node.h / 2:.1f}" rx="{node.w / 2:.1f}" ry="{node.h / 2:.1f}" fill="#333333" stroke="#333333"/>'
-    elif node.kind in {"terminator", "return"}:
+    if node.kind in {"terminator", "return"}:
         shape = f'<ellipse cx="{node.x:.1f}" cy="{y + node.h / 2:.1f}" rx="{node.w / 2:.1f}" ry="{node.h / 2:.1f}" fill="{fill}" stroke="{stroke}"/>'
     elif node.kind in {"decision", "switch"}:
         pts = f"{node.x:.1f},{y:.1f} {x + node.w:.1f},{y + node.h / 2:.1f} {node.x:.1f},{y + node.h:.1f} {x:.1f},{y + node.h / 2:.1f}"
@@ -1541,7 +1560,8 @@ def edge_points(graph: FlowGraph, edge: Edge) -> list[tuple[float, float]]:
     s = graph.node(edge.source)
     t = graph.node(edge.target)
     if edge.backward:
-        left = min(s.x - s.w / 2, t.x - t.w / 2) - side_lane_offset(edge, 240)
+        # 回边绕过整个循环体，不能只按起止两个节点估算最左边界。
+        left = side_route_coordinate(graph, edge, -1, 240)
         return [
             (s.x - s.w / 2, s.y + s.h / 2),
             (left, s.y + s.h / 2),
@@ -1550,6 +1570,15 @@ def edge_points(graph: FlowGraph, edge: Edge) -> list[tuple[float, float]]:
         ]
     if side_routed_edge(graph, edge) and t.y >= s.y:
         side = route_side(graph, edge)
+        if t.forward_inputs > 1:
+            # 主线从顶部进入，旁路直接连到同一节点侧面。
+            rail = side_route_coordinate(graph, edge, side, 80 if side < 0 else 120)
+            return [
+                (s.x + side * s.w / 2, s.y + s.h / 2),
+                (rail, s.y + s.h / 2),
+                (rail, t.y + t.h / 2),
+                (t.x + side * t.w / 2, t.y + t.h / 2),
+            ]
         lane = side_lane_index(edge)
         merge_y = t.y - 26 - lane * 12
         if re.search(r"\b(return|throw|terminate)\b", edge.label):
@@ -1573,19 +1602,20 @@ def edge_points(graph: FlowGraph, edge: Edge) -> list[tuple[float, float]]:
         ]
     if t.y >= s.y:
         mid_y = (s.y + s.h + t.y) / 2
+        if t.forward_inputs > 1 and s.x != t.x:
+            # 高度不同的兄弟分支在共同出口上方转弯，不从较长分支中间穿过。
+            mid_y = max(mid_y, t.y - 28)
         return [(s.x, s.y + s.h), (s.x, mid_y), (t.x, mid_y), (t.x, t.y)]
     return [(s.x, s.y), (t.x, t.y + t.h)]
 
 
 def side_route_coordinate(graph: FlowGraph, edge: Edge, side: int, base: float) -> float:
-    """Place a forward side channel outside every node it must bypass."""
+    """沿途所有节点都应位于旁路或回边的内侧。"""
     source = graph.node(edge.source)
     target = graph.node(edge.target)
     siblings = [edge]
-    if target.kind == "merge":
-        # Branches that intentionally converge at one connector share a rail.
-        # This depicts an actual merge instead of drawing several parallel
-        # long-distance bypasses for the same destination.
+    if not edge.backward and target.forward_inputs > 1:
+        # 同侧分支共用走线，但各自保留到实际目标的有向边。
         siblings = [
             candidate
             for candidate in graph.edges
@@ -1602,7 +1632,7 @@ def side_route_coordinate(graph: FlowGraph, edge: Edge, side: int, base: float) 
             if re.search(r"\b(return|throw|terminate)\b", candidate.label)
             and graph.node(candidate.target).id == target.id
         ]
-    top = min(graph.node(candidate.source).y for candidate in siblings)
+    top = min(target.y, min(graph.node(candidate.source).y for candidate in siblings))
     bottom = max(
         max(graph.node(candidate.source).y + graph.node(candidate.source).h, target.y + target.h)
         for candidate in siblings
@@ -1610,10 +1640,9 @@ def side_route_coordinate(graph: FlowGraph, edge: Edge, side: int, base: float) 
     nodes = [
         node
         for node in graph.nodes
-        if node.y < bottom and node.y + node.h > top
+        if node.function == source.function and node.y < bottom and node.y + node.h > top
     ]
-    shared_rail = len(siblings) > 1
-    offset = base + (24 if shared_rail else side_lane_index(edge) * 72)
+    offset = side_lane_offset(edge, base)
     if side < 0:
         return min(node.x - node.w / 2 for node in nodes) - offset
     return max(node.x + node.w / 2 for node in nodes) + offset
@@ -1624,22 +1653,19 @@ def side_routed_edge(graph: FlowGraph, edge: Edge) -> bool:
     target = graph.node(edge.target)
     if target.y <= source.y:
         return False
-    if (
-        target.kind == "terminator"
-        and source.kind in {"return", "merge"}
-        and abs(source.x - target.x) < 20
-    ):
-        return False
-    if re.search(r"\b(break|goto|return|throw|terminate)\b", edge.label):
+    terminal = re.search(r"\b(return|throw|terminate)\b", edge.label)
+    if terminal and abs(source.x - target.x) >= 20:
+        return True
+    if re.search(r"\b(break|goto)\b", edge.label):
         return True
     # Any decision outcome that skips intermediate nodes needs a side channel.
     # This includes empty guard branches such as `if (invalid) { } else ...`.
-    if source.kind not in {"decision", "switch"}:
+    if source.kind not in {"decision", "switch"} and not terminal:
         return False
     source_bottom = source.y + source.h
     target_top = target.y
     for node in graph.nodes:
-        if node.id in {source.id, target.id}:
+        if node.id in {source.id, target.id} or node.function != source.function:
             continue
         overlaps_vertical_gap = node.y < target_top and node.y + node.h > source_bottom
         crosses_spine = node.x - node.w / 2 <= source.x <= node.x + node.w / 2
@@ -1649,12 +1675,7 @@ def side_routed_edge(graph: FlowGraph, edge: Edge) -> bool:
 
 
 def assign_route_lanes(graph: FlowGraph) -> None:
-    """Assign non-overlapping side lanes to every routed edge.
-
-    The old edge-number modulo scheme reused a lane after four edges, which
-    made nested retries draw on top of each other. Here, overlapping vertical
-    intervals always receive distinct lanes.
-    """
+    """按纵向范围分配通道，保留同侧真实合流的共享路径。"""
     groups: dict[int, list[tuple[float, float, Edge]]] = {-1: [], 1: []}
     for edge in graph.edges:
         if edge.backward:
@@ -1670,17 +1691,25 @@ def assign_route_lanes(graph: FlowGraph) -> None:
         edge.route_side = side
         groups[side].append((top, bottom, edge))
 
+    # 内层先占近端通道，外层再从外侧绕行。同一合流目标的来边共用侧轨。
     for entries in groups.values():
-        lane_ends: list[float] = []
-        for top, bottom, edge in sorted(entries, key=lambda item: (item[0], item[1], edge_number(item[2].label))):
-            lane = 0
-            while lane < len(lane_ends) and lane_ends[lane] > top + 1:
-                lane += 1
-            if lane == len(lane_ends):
-                lane_ends.append(bottom)
+        lanes: list[list[tuple[float, float]]] = []
+        shared: dict[str, int] = {}
+        for top, bottom, edge in sorted(entries, key=lambda item: (item[1], item[0])):
+            target = graph.node(edge.target)
+            if not edge.backward and target.id in shared:
+                edge.route_lane = shared[target.id]
+                continue
+            for lane, intervals in enumerate(lanes):
+                if all(bottom <= start or top >= end for start, end in intervals):
+                    break
             else:
-                lane_ends[lane] = bottom
+                lane = len(lanes)
+                lanes.append([])
+            lanes[lane].append((top, bottom))
             edge.route_lane = lane
+            if not edge.backward and target.forward_inputs > 1:
+                shared[target.id] = lane
 
 
 def side_lane_offset(edge: Edge, base: float) -> float:
@@ -1697,27 +1726,27 @@ def route_side(graph: FlowGraph, edge: Edge) -> int:
         return edge.route_side
     source = graph.node(edge.source)
     target = graph.node(edge.target)
-    if "yes break" in edge.label and abs(source.x - target.x) < 20:
-        return -1
     if source.x < target.x - 10:
         return -1
+    if source.x == target.x and source.kind == "decision":
+        for fn in graph.functions:
+            if source.function == fn.name and source.x < graph.node(fn.start_id).x:
+                return -1
     return 1
 
 
 def edge_label_point(graph: FlowGraph, edge: Edge, points: list[tuple[float, float]]) -> tuple[float, float]:
     if side_routed_edge(graph, edge) or edge.backward:
         return points[1]
-    if graph.node(edge.target).kind == "merge":
-        return points[1]
+    if graph.node(edge.source).kind == "switch":
+        return points[-1][0] - 3 * len(edge.label), points[-1][1] - 18
+    if graph.node(edge.target).forward_inputs > 1:
+        return points[0][0], (points[0][1] + points[1][1]) / 2
     return points[len(points) // 2]
 
 
 def write_png(graph: FlowGraph, png_path: Path) -> None:
-    try:
-        from PIL import Image, ImageDraw, ImageFont
-    except Exception:
-        write_minimal_png(png_path, 900, 600)
-        return
+    from PIL import Image, ImageDraw, ImageFont
     min_x, min_y, max_x, max_y = graph_bounds(graph)
     width = max_x - min_x
     height = max_y - min_y
@@ -1792,9 +1821,7 @@ def draw_png_node(draw, font, node: Node, pt, scale: float) -> None:
     elif node.kind in {"break", "continue"}:
         fill = (255, 242, 204)
         outline = (214, 182, 86)
-    if node.kind == "merge":
-        draw.ellipse((x1, y1, x2, y2), fill=(51, 51, 51), outline=(51, 51, 51), width=1)
-    elif node.kind in {"terminator", "return"}:
+    if node.kind in {"terminator", "return"}:
         draw.ellipse((x1, y1, x2, y2), fill=fill, outline=outline, width=2)
     elif node.kind in {"decision", "switch"}:
         draw.polygon([(cx, y1), (x2, cy), (cx, y2), (x1, cy)], fill=fill, outline=outline)
@@ -1810,18 +1837,6 @@ def draw_png_node(draw, font, node: Node, pt, scale: float) -> None:
         bbox = draw.textbbox((0, 0), line, font=font)
         tw = bbox[2] - bbox[0]
         draw.text((cx - tw // 2, start_y + idx * line_h), line, fill=(20, 20, 20), font=font)
-
-
-def write_minimal_png(path: Path, width: int, height: int) -> None:
-    # Valid white PNG fallback, no third-party dependency required.
-    raw = b"".join(b"\x00" + b"\xff\xff\xff" * width for _ in range(height))
-    def chunk(kind: bytes, data: bytes) -> bytes:
-        return len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
-    data = b"\x89PNG\r\n\x1a\n"
-    data += chunk(b"IHDR", width.to_bytes(4, "big") + height.to_bytes(4, "big") + b"\x08\x02\x00\x00\x00")
-    data += chunk(b"IDAT", zlib.compress(raw, 9))
-    data += chunk(b"IEND", b"")
-    path.write_bytes(data)
 
 
 def validate_drawio(path: Path) -> tuple[bool, str]:
@@ -1845,7 +1860,11 @@ def edge_number(label: str) -> int:
 def enumerate_function_paths(graph: FlowGraph, max_paths_per_function: int = 200) -> list[FunctionPaths]:
     results: list[FunctionPaths] = []
     outgoing: dict[str, list[tuple[int, Edge]]] = {}
+    loop_limits: dict[str, int] = {}
     for idx, edge in enumerate(graph.edges):
+        # 同一循环的多条直接回边共用一次展开额度，避免额外枚举多轮路径。
+        if edge.backward and edge.label.endswith(" loop"):
+            idx = loop_limits.setdefault(edge.target, idx)
         outgoing.setdefault(edge.source, []).append((idx, edge))
     for edges in outgoing.values():
         edges.sort(key=lambda item: edge_number(item[1].label))
@@ -1907,12 +1926,12 @@ def write_paths_report(path: Path, function_paths: list[FunctionPaths]) -> None:
         "combinatorially. The enumeration does NOT perform data-flow analysis, so some paths "
         "may combine contradictory branch outcomes (e.g., a loop that sets `count > 0` followed "
         "by `if (count == 0)` taking the `yes` branch). Always filter paths against semantic "
-        "constraints — the listed count is an upper bound, not a precise reachable-path count."
+        "constraints. The bounded list is not an exhaustive reachable-path count."
     )
     lines.append(
         "路径是通过控制流图的组合遍历枚举的，不包含数据流分析。部分路径可能组合了矛盾的谓词 "
         "（例如循环体内设置了 `count > 0`，后续 `if (count == 0)` 却走了 `yes` 分支）。"
-        "路径数是理论上界，不是精确可达路径数，用于测试规划前必须做语义过滤。"
+        "回边次数和枚举条数均有限制，结果不是完整可达路径数，用于测试规划前必须做语义过滤。"
     )
     lines.append("")
     for item in function_paths:
@@ -2180,23 +2199,32 @@ def collect_branches(statements: list[Statement]) -> list[dict[str, object]]:
                     }
                 )
             elif stmt.kind in {"for", "while", "do_while"}:
+                outcomes = ["enter/yes", "exit/no", "loop"]
+                constant = loop_condition_value(stmt)
+                if constant is True:
+                    outcomes = ["enter/yes", "loop"]
+                elif constant is False:
+                    outcomes = ["exit/no"]
                 branches.append(
                     {
                         "id": len(branches) + 1,
                         "kind": stmt.kind,
                         "line": stmt.line,
                         "condition": stmt.label,
-                        "outcomes": ["enter/yes", "exit/no", "loop"],
+                        "outcomes": outcomes,
                     }
                 )
             elif stmt.kind == "switch":
+                outcomes = [case_label for case_label, _ in stmt.cases]
+                if "default" not in outcomes:
+                    outcomes.append("no match")
                 branches.append(
                     {
                         "id": len(branches) + 1,
                         "kind": "switch",
                         "line": stmt.line,
                         "condition": stmt.label,
-                        "outcomes": [case_label for case_label, _ in stmt.cases] or ["default"],
+                        "outcomes": outcomes,
                     }
                 )
             elif stmt.kind == "try":
@@ -2230,7 +2258,7 @@ def path_conditions(steps: list[PathStep]) -> list[str]:
 
 def path_to_json(idx: int, steps: list[PathStep]) -> dict[str, object]:
     edges = [step.edge_no for step in steps if step.edge_no]
-    labels = [step.edge_label for step in steps]
+    labels = [step.edge_label for step in steps if step.edge_no]
     conditions = path_conditions(steps)
     return {
         "id": idx,
@@ -2392,6 +2420,7 @@ def build_analysis(
                 "name": fn.name,
                 "signature": fn.header,
                 "line": fn.line,
+                "conditional_compilation_lines": fn.conditional_lines,
                 "function_id": "",  # filled by --project-prefix or LLM
                 "description_draft": draft_description(fn, calls, branches),
                 "constraint": "",   # filled by LLM
@@ -2419,10 +2448,9 @@ def build_analysis(
                     "Paths are enumerated combinatorially from the control-flow graph without "
                     "data-flow analysis. Some paths may combine contradictory branch outcomes "
                     "(e.g. a branch that depends on a variable being both zero and non-zero). "
-                    "Always filter against semantic constraints — the count is an upper bound, "
-                    "not a precise reachable-path count. "
+                    "The bounded list is not an exhaustive reachable-path count. "
                     "路径是通过控制流图的组合遍历枚举的，不包含数据流分析。部分路径可能组合了矛盾的"
-                    "谓词。路径数是理论上界，不是精确可达路径数，使用前必须做语义过滤。"
+                    "谓词。回边次数和枚举条数均有限制，结果不是完整可达路径数，使用前必须做语义过滤。"
                 ),
                 "paths": path_rows,
                 "unit_test_scenarios": [
@@ -2478,6 +2506,8 @@ def write_report(
     if functions:
         for fn in functions:
             lines.append(f"- {fn.name} at line {fn.line}: {len(fn.body)} top-level statements")
+            if fn.conditional_lines:
+                lines.append(f"  PARTIAL: unexpanded conditional compilation at lines {fn.conditional_lines}.")
     else:
         lines.append("- None. Check whether the source has complete function definitions.")
     lines.extend(["", "Branch paths:"])
@@ -2526,6 +2556,7 @@ def convert(
     graph = build_graph(functions, detail_level)
     all_paths = {
         "mermaid": out_dir / f"{name}.mmd",
+        "plantuml": out_dir / f"{name}.puml",
         "drawio": out_dir / f"{name}.drawio",
         "svg": out_dir / f"{name}.svg",
         "png": out_dir / f"{name}.png",
@@ -2535,6 +2566,11 @@ def convert(
     }
     requested = set(outputs or {"drawio"})
     requested.add("drawio")
+    for fn in functions:
+        if fn.conditional_lines:
+            print(f"warning: {fn.name}: unexpanded conditional compilation at lines "
+                  f"{fn.conditional_lines}; partial diagram, verify the active build configuration.",
+                  file=sys.stderr)
     unknown = requested - set(all_paths)
     if unknown:
         raise ValueError(f"Unknown output types: {', '.join(sorted(unknown))}")
@@ -2543,10 +2579,19 @@ def convert(
     write_drawio(graph, all_paths["drawio"])
     if "mermaid" in requested:
         write_mermaid(graph, all_paths["mermaid"])
+    if "plantuml" in requested:
+        write_plantuml(graph, all_paths["plantuml"])
+    if "png" in requested:
+        try:
+            write_png(graph, all_paths["png"])
+        except ImportError as exc:
+            print(f"warning: PNG preview unavailable ({exc}); using SVG instead.", file=sys.stderr)
+            del paths["png"]
+            requested.remove("png")
+            requested.add("svg")
+            paths["svg"] = all_paths["svg"]
     if "svg" in requested:
         write_svg(graph, all_paths["svg"])
-    if "png" in requested:
-        write_png(graph, all_paths["png"])
 
     needs_paths = bool(requested & {"paths", "report", "analysis"})
     function_paths = enumerate_function_paths(graph) if needs_paths else []
@@ -2582,11 +2627,12 @@ def main(argv: list[str] | None = None) -> int:
         "--detail-level",
         choices=("overview", "standard", "detailed"),
         default="standard",
-        help="Diagram density: standard keeps deep retry internals compact; detailed expands them",
+        help="Overview compacts simple for headers; detailed separates consecutive setup statements",
     )
     parser.add_argument("--preview", action="store_true", help="Also generate a PNG preview")
     parser.add_argument("--svg", action="store_true", help="Also generate an SVG preview")
     parser.add_argument("--mermaid", action="store_true", help="Also generate Mermaid text")
+    parser.add_argument("--plantuml", action="store_true", help="Also generate PlantUML source (.puml, DOT mode)")
     parser.add_argument("--paths", action="store_true", help="Also generate the path report")
     parser.add_argument("--report", action="store_true", help="Also generate the conversion report")
     parser.add_argument("--analysis", action="store_true", help="Also generate analysis JSON")
@@ -2604,7 +2650,7 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = args.out_dir or skill_dir / "output"
     outputs = {"drawio"}
     if args.all:
-        outputs = {"drawio", "png", "svg", "mermaid", "paths", "report", "analysis"}
+        outputs = {"drawio", "png", "svg", "mermaid", "plantuml", "paths", "report", "analysis"}
         args.validate = True
         args.dd = True
         args.ut = True
@@ -2615,12 +2661,17 @@ def main(argv: list[str] | None = None) -> int:
             outputs.add("svg")
         if args.mermaid:
             outputs.add("mermaid")
+        if args.plantuml:
+            outputs.add("plantuml")
         if args.paths:
             outputs.add("paths")
         if args.report:
             outputs.add("report")
         if args.analysis:
             outputs.add("analysis")
+    if args.dd or args.ut:
+        # DD/UT 必须使用本次转换的数据，不能复用同名旧文件。
+        outputs.add("analysis")
     try:
         paths = convert(source, out_dir, args.name, outputs, args.function_name, args.detail_level)
     except Exception as exc:
@@ -2642,26 +2693,14 @@ def main(argv: list[str] | None = None) -> int:
             if result.returncode != 0:
                 if result.stderr:
                     print(result.stderr, file=sys.stderr)
-                print("note: validation found issues. Fix and re-run, or inspect manually.", file=sys.stderr)
+                return result.returncode
         else:
-            print("note: validate.py not found — skipping structural validation", file=sys.stderr)
+            print("error: validate.py not found", file=sys.stderr)
+            return 1
 
     # DD/UT generation
     if (args.dd or args.ut) and "drawio" in paths:
-        analysis_path = paths.get("drawio").parent / f"{paths['drawio'].stem}.analysis.json"
-        if not analysis_path.exists():
-            # analysis wasn't generated — regenerate it
-            source_path = source
-            functions = parse_source(source_path)
-            if args.function_name:
-                functions = [fn for fn in functions if fn.name == args.function_name
-                             or base_function_name(fn.name) == args.function_name]
-            if functions:
-                graph = build_graph(functions, args.detail_level)
-                function_paths = enumerate_function_paths(graph)
-                ok, message = validate_drawio(paths["drawio"])
-                analysis = build_analysis(source_path, functions, graph, function_paths, paths, ok, message)
-                write_analysis(analysis_path, analysis)
+        analysis_path = paths["analysis"]
 
         if args.dd:
             dd_script = Path(__file__).resolve().parent / "dd_generator.py"
@@ -2669,9 +2708,12 @@ def main(argv: list[str] | None = None) -> int:
                 cmd = [sys.executable, str(dd_script), str(analysis_path)]
                 if args.project_prefix:
                     cmd += ["--project-prefix", args.project_prefix]
-                subprocess.run(cmd)
+                result = subprocess.run(cmd)
+                if result.returncode:
+                    return result.returncode
             else:
-                print("note: dd_generator.py not found — skipping DD generation", file=sys.stderr)
+                print("error: dd_generator.py not found", file=sys.stderr)
+                return 1
 
         if args.ut:
             ut_script = Path(__file__).resolve().parent / "ut_generator.py"
@@ -2679,9 +2721,12 @@ def main(argv: list[str] | None = None) -> int:
                 cmd = [sys.executable, str(ut_script), str(analysis_path)]
                 if args.project_prefix:
                     cmd += ["--project-prefix", args.project_prefix]
-                subprocess.run(cmd)
+                result = subprocess.run(cmd)
+                if result.returncode:
+                    return result.returncode
             else:
-                print("note: ut_generator.py not found — skipping UT generation", file=sys.stderr)
+                print("error: ut_generator.py not found", file=sys.stderr)
+                return 1
 
     return 0
 

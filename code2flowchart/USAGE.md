@@ -12,20 +12,28 @@ code2flowchart 是一个 C/C++ 代码 → 流程图 + 详细设计 + 单元测�
 python code2flowchart/scripts/code2flowchart.py source.c --function target_func
 ```
 
-产出：`output/<function>/<function>.drawio`
+默认产出：`code2flowchart/output/<function>/<function>.drawio`。用 `-o output` 指定项目输出目录。
 
-### 2. 生成全部产物（推荐）
+需要对照三种格式时，一次生成同一张控制流图的 draw.io、Mermaid 和 PlantUML 源文件：
+
+```bash
+python code2flowchart/scripts/code2flowchart.py source.c --function target_func -o output --mermaid --plantuml --validate
+```
+
+生成文本图不需要安装渲染器。实际预览和检查见[本机渲染说明](references/flowchart-conventions.md#多格式产物与本机渲染)。遇到条件编译警告，请先核实目标硬件配置。
+
+### 2. 生成全部产物（包含 DD 和 UT）
 
 ```bash
 python code2flowchart/scripts/code2flowchart.py source.c \
     --function target_func \
-    --all --dd --ut \
-    --project-prefix SWDD_<MODULE>
+    --all \
+    --project-prefix SWDD_MODULE
 ```
 
 | flag | 说明 |
 |------|------|
-| `--all` | 生成所有基础产物（drawio/png/svg/mermaid/paths/report/analysis/validate） |
+| `--all` | 生成 draw.io、Mermaid、PlantUML、预览、路径、报告、分析、DD/UT，并做结构校验 |
 | `--dd` | 生成详细设计文档 `.dd.md` |
 | `--ut` | 生成单元测试文档+骨架代码 `.ut.md` `.ut.cpp` `.ut.c` |
 | `--project-prefix` | 设置 Function ID 前缀，如 `SWDD_CHARGE` |
@@ -39,7 +47,7 @@ python code2flowchart/scripts/code2flowchart.py source.c \
 ```
 
 代理会自动：
-1. 保存代码 → 运行 `code2flowchart.py --all --validate`
+1. 定位代码并选择函数，运行 `code2flowchart.py source.c --function target_func --validate`，其他格式按需添加
 2. 校验 `.drawio`（`validate.py`，0 errors 才继续）
 3. 视觉自查 PNG 预览（7项缺陷检查）
 4. 展示结果，收集反馈（最多 5 轮）
@@ -127,9 +135,10 @@ python code2flowchart/scripts/code2flowchart.py source.c \
 | 文件 | 用途 | 触发方式 |
 |------|------|----------|
 | `<fn>.drawio` | 可编辑流程图 | 默认 |
-| `<fn>.png` | 位图预览 | `--preview` / `--all` |
+| `<fn>.png` | 位图预览，缺 Pillow 时改用 SVG | `--preview` / `--all` |
 | `<fn>.svg` | 矢量预览 | `--svg` / `--all` |
 | `<fn>.mmd` | Mermaid 文本 | `--mermaid` / `--all` |
+| `<fn>.puml` | PlantUML 流程图（DOT 模式） | `--plantuml` / `--all` |
 | `<fn>.paths.md` | 分支路径序列 | `--paths` / `--all` |
 | `<fn>.report.md` | 转换报告 | `--report` / `--all` |
 | `<fn>.analysis.json` | 结构化分析数据 | `--analysis` / `--all` |
