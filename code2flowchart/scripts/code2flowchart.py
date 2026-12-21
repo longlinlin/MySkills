@@ -3117,6 +3117,8 @@ def convert(
     layout_model: Path | None = None,
     auto_layout: bool = False,
     self_task_handle: str | None = None,
+    function_id: str | None = None,
+    soc: str | None = None,
 ) -> dict[str, Path]:
     functions = parse_source(source, defined_macros, undefined_macros, allow_partial=allow_partial)
     if not functions:
@@ -3128,6 +3130,8 @@ def convert(
         ]
         if not functions:
             raise ValueError(f"Function not found: {function_name}")
+    if function_id and len(functions) != 1:
+        raise ValueError("--function-id requires exactly one function; use --function")
     if self_task_handle:
         if not function_name or len(functions) != 1 or not re.fullmatch(r"[A-Za-z_]\w*", self_task_handle):
             raise ValueError("--self-task-handle requires --function and one handle identifier")
@@ -3206,10 +3210,13 @@ def convert(
     if "report" in requested:
         write_report(all_paths["report"], functions, ok, message, function_paths, requested)
     if "analysis" in requested:
-        write_analysis(
-            all_paths["analysis"],
-            build_analysis(source, functions, graph, function_paths, paths, ok, message),
-        )
+        analysis = build_analysis(source, functions, graph, function_paths, paths, ok, message)
+        for item in analysis["functions"]:
+            if function_id:
+                item["function_id"] = function_id
+            if soc:
+                item["soc"] = soc
+        write_analysis(all_paths["analysis"], analysis)
     if not ok:
         raise RuntimeError(message)
     return paths
@@ -3253,6 +3260,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dd", action="store_true", help="Generate Detailed Design document (.dd.md) from analysis.json")
     parser.add_argument("--ut", action="store_true", help="Generate Unit Test design (.ut.md) and test code (.ut.cpp, .ut.c)")
     parser.add_argument("--project-prefix", default="", help="Function ID prefix, e.g. SWDD_CHARGE (sets function_id in DD/UT)")
+    parser.add_argument("--function-id", help="Use the exact DD ID for a single function")
+    parser.add_argument("--soc", help="UT case number platform, e.g. MCU or SOC")
     parser.add_argument("--vcast-unit", help="VectorCAST unit name; emit path cases and a .tst file")
     parser.add_argument("--ut-cases", type=Path, help="Reviewed path inputs and expected results (JSON)")
     parser.add_argument("--all", action="store_true", help="Generate every supported artifact (implies --validate --dd --ut)")
@@ -3271,6 +3280,13 @@ def main(argv: list[str] | None = None) -> int:
     skill_dir = Path(__file__).resolve().parent.parent
     out_dir = args.out_dir or skill_dir / "output"
     outputs = {"drawio"}
+    for identifier in (args.function_id, args.soc):
+        if identifier is not None and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", identifier):
+            parser.error("--function-id and --soc must be identifiers")
+    if args.soc:
+        args.ut = True
+    if args.function_id:
+        outputs.add("analysis")
     if args.vcast_unit or args.ut_cases:
         args.ut = True
         outputs.add("paths")
@@ -3304,6 +3320,8 @@ def main(argv: list[str] | None = None) -> int:
             layout_model=args.layout_model,
             auto_layout=args.auto_layout,
             self_task_handle=args.self_task_handle,
+            function_id=args.function_id,
+            soc=args.soc,
         )
     except Exception as exc:
         print(f"Conversion failed: {exc}", file=sys.stderr)

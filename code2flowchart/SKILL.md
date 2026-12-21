@@ -53,6 +53,8 @@ python code2flowchart/scripts/code2flowchart.py source.c --function target -o ou
 
 涉及 GTest、GoogleTest、VectorCAST、VCAST 或 .tst 时按[路径用例流程](USAGE.md#路径单测)操作。先核对函数、宏配置、路径是否截断和跳转目标，再以函数名、P 编号、完整边序列关联用例。只有核实当前任务句柄后才用 `--self-task-handle`。不要从 `break`、任务 API 名或单一路径推断业务成功。类型化 catch 只作候选分析，不推断 C++ 类型匹配。
 
+每个 GTest 和 VectorCAST 用例上方都要有[统一的 12 字段用例头](references/unit-test-design.md#用例头与追溯)。核对 DD 编号、用例名与完整边序列，区分设计方法和动态验证方法。需要表格时用 [ut_spec.py](scripts/ut_spec.py) 从实际测试文件提取 CSV、JSON 或按函数分表的 Excel，参见[导出命令](USAGE.md#用例头与规格表)。不能把静态检查、主机回放或未执行示例记为测试通过。
+
 未复核的路径在 GTest 保持跳过，在 .tst 只写注释。提供已确认的输入、预期和头文件后用 `--ut-cases` 绑定。记录生成、编译、执行、观测路径四个不同状态，只有真实插桩与断言才可报告实测路径。VectorCAST 环境不可用时写明未导入或未执行。
 
 1. 必须通过 `--validate` 或 `python code2flowchart/scripts/validate.py output/target/target.drawio`。非零退出码先排查；警告逐项核实。`--strict` 可将警告视为失败，`--score` 比较同一张图的不同布局，越低越好。XML 合法不证明语义正确。

@@ -11,13 +11,10 @@ import re
 import sys
 from pathlib import Path
 
-# ---------------------------------------------------------------------------
-# 只给出待复核的需求分析方法，不按路径序号猜测测试方法。
-# ---------------------------------------------------------------------------
+from ut_spec import DESIGN_METHODS, TEST_METHODS, case_number, normalize_method, render_header, validate
 
-DEFAULT_DESIGN_METHOD = "Analysis of requirements (待源码复核与参数用例补充)"
-DEFAULT_TEST_METHOD = "Requirement-based test"
-DEFAULT_TEST_ENVIRONMENT = "TBD (host / SIL / PIL / HIL)"
+
+DEFAULT_TEST_ENVIRONMENT = "software-in-the-loop"
 
 
 def _function_id(function: dict, index: int, project_prefix: str) -> str:
@@ -45,6 +42,46 @@ def _test_goal_from_conditions(conditions: list[str], labels: list[str] | None =
     return "核对路径证据：" + "; ".join(unique_items)
 
 
+def case_fields(fn, func_id, index, path):
+    """四个追溯字段由图和编号生成，其余字段允许项目按用例复核。"""
+    name = fn["name"]
+    sequence = path.get("edge_sequence_text", "").replace("-", "_")
+    if "edge_sequence" in path:
+        numbers = "_".join(map(str, path["edge_sequence"]))
+        if sequence and numbers != sequence:
+            raise ValueError("edge sequence mismatch: " + name)
+        sequence = numbers
+    goal = _test_goal_from_conditions(path.get("conditions", []), path.get("labels", []))
+    fields = {
+        "Function Name": name,
+        "Test Case No": case_number(func_id, index, fn.get("soc", "")),
+        "Sequence": sequence,
+        "Case Design Method": DESIGN_METHODS[0],
+        "Test Method": TEST_METHODS[0],
+        "Test Environment": DEFAULT_TEST_ENVIRONMENT,
+        "Function ID": func_id,
+        "Test Goal": " ".join(goal.splitlines()).replace("*/", "* /"),
+        "Pre condition": "TBD: 待确认参数、初始状态与桩返回序列",
+        "Action": f"Call {name}(...)",
+        "Expected Result": "TBD: 待确认返回值与副作用",
+        "Post condition": "TBD: 待确认最终状态与禁止调用",
+    }
+    if path.get("reviewed"):
+        arguments = ", ".join(str(path["inputs"][p["name"]]) for p in fn["parameters"])
+        fields["Pre condition"] = json.dumps(path["inputs"]) if path["inputs"] else "No input parameters"
+        fields["Action"] = f"Call {name}({arguments})"
+        fields["Expected Result"] = f"Return {path['expected']}"
+        fields["Post condition"] = "Only return value checked; side effects not verified"
+    metadata = path.get("metadata", {})
+    fixed = {"Function Name", "Function ID", "Test Case No", "Sequence"}
+    if not isinstance(metadata, dict) or fixed.intersection(metadata):
+        raise ValueError("metadata cannot override function, ID or Sequence")
+    fields.update(metadata)
+    fields["Test Method"] = normalize_method(fields["Test Method"])
+    validate(fields)
+    return fields
+
+
 def generate_ut_md(analysis: dict, paths_data: dict, project_prefix: str = "") -> str:
     """生成包含未执行状态与证据缺口的 UT 设计文档。"""
     functions = analysis.get("functions", [])
@@ -67,7 +104,8 @@ def generate_ut_md(analysis: dict, paths_data: dict, project_prefix: str = "") -
         lines.append(f"**Function ID:** `{func_id}`  ")
         lines.append("**Design Status:** DRAFT  ")
         lines.append("**Execution Status:** NE (未执行)  ")
-        lines.append(f"**Test Environment:** {DEFAULT_TEST_ENVIRONMENT}  ")
+        lines.append(f"**Planned Test Environment:** {DEFAULT_TEST_ENVIRONMENT}  ")
+        lines.append("**Verified Environment:** TBD (host / SIL / PIL / HIL)  ")
         lines.append(f"**Test Frameworks:** {', '.join(test_frameworks) if test_frameworks else 'GoogleTest + FFF, Unity + CMock'}  ")
         lines.append(f"**Candidate Graph Paths:** {len(paths)}  ")
         if fn.get("paths_truncated"):
@@ -94,53 +132,32 @@ def generate_ut_md(analysis: dict, paths_data: dict, project_prefix: str = "") -
         lines.append("")
         lines.append("| # | Test Case ID | Sequence | Design Method | Test Method | Goal |")
         lines.append("|---|-------------|----------|---------------|-------------|------|")
-        for i, path in enumerate(paths):
-            tc_id = f"{func_id}_UT{i+1:03d}"
-            seq = path.get("edge_sequence_text", "")
-            conditions = path.get("conditions", [])
-            pat_labels = path.get("labels", [])
-            method = DEFAULT_DESIGN_METHOD
-            test_method = DEFAULT_TEST_METHOD
-            goal = _markdown_cell(_test_goal_from_conditions(conditions, pat_labels))
-            lines.append(f"| {i+1} | `{tc_id}` | `{seq}` | {method} | {test_method} | {goal} |")
+        for index, path in enumerate(paths, 1):
+            fields = case_fields(fn, func_id, index, path)
+            cells = [str(index), "`" + fields["Test Case No"] + "`", "`" + fields["Sequence"] + "`",
+                     fields["Case Design Method"], fields["Test Method"], fields["Test Goal"]]
+            lines.append("| " + " | ".join(_markdown_cell(cell) for cell in cells) + " |")
         lines.append("")
 
         # Detailed test cases
         lines.append("## Detailed Test Cases")
         lines.append("")
-        for i, path in enumerate(paths):
-            tc_id = f"{func_id}_UT{i+1:03d}"
-            seq = path.get("edge_sequence_text", "")
-            conditions = path.get("conditions", [])
+        for index, path in enumerate(paths, 1):
+            fields = case_fields(fn, func_id, index, path)
             labels = path.get("labels", [])
-            method = DEFAULT_DESIGN_METHOD
-            test_method = DEFAULT_TEST_METHOD
-            goal = _markdown_cell(_test_goal_from_conditions(conditions, labels))
-
-            lines.append(f"### UT{i+1:03d}: `{tc_id}`")
+            lines.append(f"### UT{index:03d}: `{fields['Test Case No']}`")
             lines.append("")
             lines.append("| Field | Value |")
             lines.append("|-------|-------|")
-            lines.append(f"| **Test Case ID** | `{tc_id}` |")
-            lines.append(f"| **Function ID** | `{func_id}` |")
-            lines.append(f"| **Function Name** | `{name}` |")
-            lines.append(f"| **Sequence** | `{seq}` |")
-            lines.append(f"| **Path ID** | P{i+1:03d} |")
+            for key, value in fields.items():
+                lines.append(f"| **{key}** | {_markdown_cell(value)} |")
+            lines.append(f"| **Path ID** | P{index:03d} |")
             if path.get("reviewed"):
                 lines.append(f"| **确认的输入** | `{json.dumps(path['inputs'])}` |")
                 lines.append(f"| **确认的返回值** | `{path['expected']}` |")
-            lines.append(f"| **Case Design Method** | {method} |")
-            lines.append(f"| **Test Method** | {test_method} |")
-            lines.append(f"| **Test Environment** | {DEFAULT_TEST_ENVIRONMENT} |")
-            lines.append(f"| **Test Goal** | {goal} |")
             lines.append("| **Requirement / Source Reference** | TBD：需求、源码位置与当前图版本 |")
             if not path.get("reviewed"):
                 lines.append("| **Input / Dependency Setup** | TBD：具体参数、全局状态、真实签名与 mock 返回序列 |")
-            lines.append(f"| **Precondition** | (To be filled by review: set up mocks, initial state) |")
-            lines.append(f"| **Action** | Call `{name}()` with appropriate arguments |")
-            if not path.get("reviewed"):
-                lines.append("| **Expected Result** | (To be filled by review: assert expected behavior) |")
-            lines.append(f"| **Post-condition** | (To be filled by review: verify final state) |")
             lines.append(f"| **Actual Result** | (To be filled after test execution) |")
             lines.append("| **Execution Status** | NE |")
             lines.append("| **Evidence / Defect / Regression** | TBD：命令、日志、覆盖率、缺陷与回归记录 |")
@@ -165,21 +182,7 @@ def generate_ut_md(analysis: dict, paths_data: dict, project_prefix: str = "") -
 # GoogleTest + FFF code generation
 # ---------------------------------------------------------------------------
 
-G_TEST_TEMPLATE = """/**
- * @Test Case ID: {tc_id}
- * @Function ID: {func_id}
- * @Function Name: {fn_name}
- * @Sequence: {sequence}
- * @Case Design Method: {design_method}
- * @Test Environment: {test_env}
- * @Test Method: {test_method}
- * @Test Goal: {test_goal}
- * @Precondition: (To be filled)
- * @Action: Call {fn_name}()
- * @Expected Result: (To be filled)
- * @Post-condition: (To be filled)
- */
-TEST_F({suite_name}, {tc_id})
+G_TEST_TEMPLATE = """TEST_F({suite_name}, {tc_id})
 {{
     GTEST_SKIP() << "DRAFT: implement real inputs, call and assertions first";
 
@@ -193,8 +196,7 @@ TEST_F({suite_name}, {tc_id})
 
 
 def _gtest_suite_name(fn_name: str) -> str:
-    """Derive a GoogleTest suite name from function name."""
-    # Convert snake_case to CamelCase
+    """由下划线命名的函数生成测试夹具名。"""
     parts = fn_name.split("_")
     return "".join(p.capitalize() for p in parts) + "Test"
 
@@ -207,7 +209,7 @@ def generate_gtest_cpp(analysis: dict, project_prefix: str = "") -> str:
 
     source = analysis.get("source", "")
     lines: list[str] = [
-        "// 自动生成的单元测试草稿，尚未验证编译或执行。",
+        "// 自动生成的单元测试，编译和执行状态以本次运行报告为准。",
         f"// 源码：{source}",
         "// 生成器：code2flowchart ut_generator.py",
         "//",
@@ -257,14 +259,16 @@ def generate_gtest_cpp(analysis: dict, project_prefix: str = "") -> str:
         lines.append("};")
         lines.append("")
 
-        # Test cases per path
         for i, path in enumerate(paths):
-            tc_id = f"{func_id}_UT{i+1:03d}"
-            seq = path.get("edge_sequence_text", "")
+            fields = case_fields(fn, func_id, i+1, path)
+            tc_id = fields["Test Case No"]
+            seq = fields["Sequence"].replace("_", "-")
             lines.append(f"// P{i+1:03d} | {tc_id} | {seq}")
+            lines.append(render_header(fields))
             if path.get("reviewed"):
                 arguments = ", ".join(str(path["inputs"][p["name"]]) for p in fn["parameters"])
                 lines.extend([f"TEST_F({suite}, {tc_id})", "{"])
+                lines.append(f'    RecordProperty("case_id", "{tc_id}");')
                 lines.append(f'    RecordProperty("path_id", "P{i+1:03d}");')
                 lines.append(f'    RecordProperty("expected_edges", "{seq}");')
                 trace = analysis.get("trace")
@@ -279,22 +283,10 @@ def generate_gtest_cpp(analysis: dict, project_prefix: str = "") -> str:
                     lines.append(f'    EXPECT_STREQ("{seq}", observed);')
                 lines.extend(["}", ""])
                 continue
-            conditions = path.get("conditions", [])
-            pat_labels = path.get("labels", [])
-            method = DEFAULT_DESIGN_METHOD
-            test_method = DEFAULT_TEST_METHOD
-            goal = _test_goal_from_conditions(conditions, pat_labels)
-
             lines.append(
                 G_TEST_TEMPLATE.format(
                     tc_id=tc_id,
-                    func_id=func_id,
                     fn_name=name,
-                    sequence=seq,
-                    design_method=method,
-                    test_env=DEFAULT_TEST_ENVIRONMENT,
-                    test_method=test_method,
-                    test_goal=goal,
                     suite_name=suite,
                     fake_mocks="    // TODO: 按用例设置参数、返回序列、调用次数和有依据的顺序。",
                 )
@@ -308,21 +300,7 @@ def generate_gtest_cpp(analysis: dict, project_prefix: str = "") -> str:
 # Unity + CMock code generation
 # ---------------------------------------------------------------------------
 
-UNITY_TEMPLATE = """/**
- * @Test Case ID: {tc_id}
- * @Function ID: {func_id}
- * @Function Name: {fn_name}
- * @Sequence: {sequence}
- * @Case Design Method: {design_method}
- * @Test Environment: {test_env}
- * @Test Method: {test_method}
- * @Test Goal: {test_goal}
- * @Precondition: (To be filled)
- * @Action: Call {fn_name}()
- * @Expected Result: (To be filled)
- * @Post-condition: (To be filled)
- */
-void test_{tc_id}(void)
+UNITY_TEMPLATE = """void test_{tc_id}(void)
 {{
     TEST_IGNORE_MESSAGE("DRAFT: implement real inputs, call and assertions first");
 
@@ -382,16 +360,11 @@ def generate_unity_c(analysis: dict, project_prefix: str = "") -> str:
         lines.append(f" * ============================================================ */")
         lines.append("")
 
-        # Test cases
-        for i, path in enumerate(paths):
-            tc_id = f"{func_id}_UT{i+1:03d}"
+        for index, path in enumerate(paths, 1):
+            fields = case_fields(fn, func_id, index, path)
+            tc_id = fields["Test Case No"]
             test_ids.append(tc_id)
-            seq = path.get("edge_sequence_text", "")
-            conditions = path.get("conditions", [])
-            pat_labels = path.get("labels", [])
-            method = DEFAULT_DESIGN_METHOD
-            test_method = DEFAULT_TEST_METHOD
-            goal = _test_goal_from_conditions(conditions, pat_labels)
+            lines.append(render_header(fields))
 
             cmock_expects = ""
             if calls:
@@ -401,13 +374,7 @@ def generate_unity_c(analysis: dict, project_prefix: str = "") -> str:
             lines.append(
                 UNITY_TEMPLATE.format(
                     tc_id=tc_id,
-                    func_id=func_id,
                     fn_name=name,
-                    sequence=seq,
-                    design_method=method,
-                    test_env=DEFAULT_TEST_ENVIRONMENT,
-                    test_method=test_method,
-                    test_goal=goal,
                     cmock_expects=cmock_expects or "    /* 核对是否有未显式解析的外部依赖。 */",
                 )
             )
@@ -437,7 +404,9 @@ def case_template(analysis: dict, prefix: str) -> dict:
         for index, path in enumerate(fn["paths"], 1):
             records.append({
                 "function": fn["name"], "path_id": f"P{index:03d}",
-                "case_id": f"{function_id}_UT{index:03d}",
+                "case_id": case_number(function_id, index, fn.get("soc", "")),
+                "function_id": function_id,
+                "metadata": {},
                 "edge_sequence": path["edge_sequence"],
                 "conditions": path["conditions"],
                 "reviewed": False,
@@ -493,6 +462,8 @@ def bind_cases(analysis: dict, template: dict, config: dict) -> None:
         for key in ("function", "path_id", "edge_sequence", "conditions"):
             if current[key] != record.get(key):
                 raise ValueError(f"{case_id}: {key} mismatch; check the current diagram")
+        if record.get("function_id", current["function_id"]) != current["function_id"]:
+            raise ValueError(f"{case_id}: function_id mismatch")
         if record.get("reviewed") is not True:
             continue
         fn = functions[record["function"]]
@@ -508,7 +479,10 @@ def bind_cases(analysis: dict, template: dict, config: dict) -> None:
             checked_integer(record["inputs"][param["name"]], param["type"])
         checked_integer(record["expected"], fn["return_value"]["type"])
         index = int(current["path_id"][1:]) - 1
-        fn["paths"][index].update(reviewed=True, inputs=record["inputs"], expected=record["expected"])
+        path = fn["paths"][index]
+        path.update(reviewed=True, inputs=record["inputs"], expected=record["expected"],
+                    metadata=record.get("metadata", {}))
+        case_fields(fn, current["function_id"], index+1, path)
     analysis["ut_header"] = header
     analysis["trace"] = trace
 
@@ -527,7 +501,9 @@ def generate_vcast(analysis: dict, unit: str, prefix: str = "") -> str:
         if fn.get("paths_truncated"):
             lines.append("-- PARTIAL: candidate paths truncated")
         for index, path in enumerate(fn["paths"], 1):
-            case_id = f"{function_id}_UT{index:03d}"
+            fields = case_fields(fn, function_id, index, path)
+            case_id = fields["Test Case No"]
+            lines.append(render_header(fields, vcast=True))
             note = f"{name} P{index:03d} edges={path['edge_sequence_text']}"
             if not path.get("reviewed"):
                 lines.append(f"-- DRAFT {case_id}: {note}")
@@ -546,6 +522,8 @@ def main():
         description="Generate Unit Test design (.ut.md) and test code from analysis.json"
     )
     ap.add_argument("analysis_json", type=Path, help="Path to analysis.json produced by code2flowchart.py")
+    ap.add_argument("--soc", help="Platform prefix, e.g. MCU")
+    ap.add_argument("--function-id", help="Single function identifier from DD")
     ap.add_argument("--vcast-unit", help="VectorCAST unit for .tst export")
     ap.add_argument("--ut-cases", type=Path, help="Reviewed case JSON; never overwritten")
     ap.add_argument("--project-prefix", default="",
@@ -571,6 +549,17 @@ def main():
         pass  # paths data is already embedded in analysis.json
 
     prefix = args.project_prefix
+    if args.function_id:
+        if len(analysis["functions"]) != 1:
+            ap.error("--function-id requires exactly one function")
+        analysis["functions"][0]["function_id"] = args.function_id
+    for number, fn in enumerate(analysis["functions"], 1):
+        if args.soc:
+            fn["soc"] = args.soc
+        try:
+            case_number(_function_id(fn, number, prefix), max(len(fn["paths"]), 1), fn.get("soc", ""))
+        except ValueError as exc:
+            ap.error(str(exc))
     if args.vcast_unit or args.ut_cases:
         if prefix and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", prefix):
             ap.error("project prefix must be a C identifier")

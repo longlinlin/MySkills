@@ -1,0 +1,33 @@
+// 规格示例：由项目提供夹具、符号与真实函数，未在本例独立编译。
+/**
+ * @Function Name: eng_aging_start
+ * @Test Case No: MCU_SWDD_MCU_Engineering_F002_UT003
+ * @Sequence: 1_2_3_4_5_12
+ * @Case Design Method: Analysis of requirements + Error Guessing
+ * @Test Method: Requirements-based test (fault injection)
+ * @Test Environment: software-in-the-loop
+ * @Function ID: SWDD_MCU_Engineering_F002
+ * @Test Goal: Verify aging does not start when the flag readback is not AGING_ON.
+ * @Pre condition: EOL is OFF; EEPROM write succeeds but readback returns AGING_OFF.
+ * @Action: Call eng_aging_start()
+ * @Expected Result: Write AGING_ON once, read AGING_OFF once and exit without starting aging.
+ * @Post condition: tm_timer_create_x is NOT called.
+ */
+TEST_F(EngineeringF002Test, MCU_SWDD_MCU_Engineering_F002_UT003)
+{
+    using namespace ::testing;
+
+    // Seq 5 -> 12：全程禁止创建定时器，避免顺序约束掩盖提前调用。
+    EXPECT_CALL(stTimerMock, tm_timer_create_x(_, _, _)).Times(0);
+    InSequence order;
+    // Seq 2：允许进入老化启动分支。
+    EXPECT_CALL(stEolMock, GetState()).WillOnce(Return(EOL_OFF));
+    // Seq 3：示例假定写缓冲区为字节指针，接入时按实际声明确认。
+    EXPECT_CALL(stEepromMock, Write(AGING_FLAG_ADDR, Pointee(static_cast<u8>(AGING_ON)), _)).Times(1)
+        .WillOnce(Return(E_OK));
+    // Seq 4：总线读取正常，但故意注入回读内容失配。
+    EXPECT_CALL(stEepromMock, Read(AGING_FLAG_ADDR, _, _)).Times(1)
+        .WillOnce(DoAll(SetArgPointee<1>(static_cast<u8>(AGING_OFF)), Return(E_OK)));
+
+    eng_aging_start();
+}

@@ -75,7 +75,7 @@ Example: `SWDD_CHARGE_F001`, `SWDD_CHARGE_F002`
 
 | Section | Source | Auto/LM |
 |---------|--------|---------|
-| Function ID | `--project-prefix` + auto-number | Auto |
+| Function ID | 单函数优先使用 `--function-id` 指定 DD 编号；其次 `--project-prefix` + 顺序号 | Auto |
 | Function Declaration | `analysis.json` → `signature` | Auto |
 | Description | `analysis.json` → `description_draft` | Needs LLM enrichment |
 | Constraint | Placeholder | Needs LLM enrichment |
@@ -113,35 +113,61 @@ When the agent runs DD generation, it should:
 
 ## UT Document Specification
 
-### Test Case ID Convention
+### 用例头与追溯
 
+按项目测试计划 §6.1.6、§5.5、§5.1 执行。测试代码是规格表的来源，不能在 Excel 和源码里各维护一份。生成式用例先在审过的配置或夹具里维护，重新生成后再从**实际参与测试的文件**提取。手写用例直接维护头注释。
+
+1. 设计与路径：先用 DD 对应函数和实际宏配置确认可达路径，记录图版本。每个函数一个 Function ID、一个工作表。使用 `--soc MCU --function-id SWDD_MCU_Engineering_F002` 时，第三条用例为 `MCU_SWDD_MCU_Engineering_F002_UT003`。已含平台前缀时不重复，省略平台保留历史格式。未提供编号时 `LOCAL_F001` 只作草稿，不能伪造正式需求 ID。
+2. 用例设计：每一条具体输入与断言有独立编号，同一路径可设计多条用例，不能按路径去重。自动模板仅给每条候选路径一个起点；额外边界、重试深度和异常场景在项目夹具中独立编号。编号不因排序而复用，重画图后复核所有边序列。
+3. 实现：单条用例与头一一对应。GTest 用 `/** ... */` 紧贴 `TEST_F`，脚本用 `--` 注释每一行，放在 `TEST.SUBPROGRAM` 之前。未审核脚本只跟 `-- DRAFT`，不产生 `TEST.NEW`。不要用一条参数化测试头代表多个不同规格。参见 [UT003 GTest](../examples/eng_aging_start.ut.cpp.in) 和 [VectorCAST 草稿](../examples/eng_aging_start.tst)。
+4. 执行：核对真实夹具的参数、桩输出、调用次数、禁止行为与断言，再编译执行。GTest 输出 XML，VectorCAST 在对应环境执行并归档其原生报告。主机回放不能标记为原生通过。
+5. 提取与追溯：按[导出命令](../USAGE.md#用例头与规格表)关联需求、函数、用例、边序列、来源行与结果。出现缺字段、重号、同号规格冲突或 XML 预期路径过期，先修来源再导出。不同 VectorCAST 适配脚本的相同规格合并一行。构建标识、源码版本、覆盖率报告、缺陷与回归记录单独归档，设计用例数不是覆盖率。
+
+### 字段约定
+
+每个字段单独一行，使用 `@字段名: 值`。下表前 12 项必填，最后一项可选。
+
+| 字段 | 填写与核对 |
+|---|---|
+| Function Name | 被测函数原名，适配器代调时仍写实际被测函数 |
+| Test Case No | 必须等于 GTest 宏第二个参数和脚本 TEST.NAME，后缀 UT001 至 UT999 |
+| Sequence | 图上实际经过的边号，用下划线连接；保留回边和重复段，禁止排序、去重或自行补号 |
+| Case Design Method | 用例从何推导，允许用 ` + ` 组合多种方法 |
+| Test Method | 用什么动态手段验证，不填写代码评审或静态分析 |
+| Test Environment | 默认计划为 `software-in-the-loop`；执行后按真实环境复核，不能据此声称实板验证 |
+| Function ID | DD 函数编号，不加用例后缀 |
+| Test Goal | 本用例要证实或排除的具体行为 |
+| Pre condition | 初始状态、输入约束、桩的返回序列与故障注入点 |
+| Action | 明确被测调用及参数 |
+| Expected Result | 可观测的返回值、输出或行为，与断言对应 |
+| Post condition | 最终状态、调用次数、禁止调用或不变性；未测副作用必须说明 |
+| Requirement ID | 有独立需求编号时记录，不能用 Function ID 代替 |
+
+### 方法选择
+
+- `Analysis of requirements`：有需求或 DD 处理流程时使用。自动给出的分析只是候选，人工确认才有效。
+- `Equivalence Classes`：输入或输出分组，各选代表值。
+- `Boundary Values`：在上下限和相邻点取值，通常联合等价类使用。
+- `Error Guessing`：易错状态、回读失配、异常指针或重试耗尽。不能仅根据 break、return 或单次回边推断业务结果。
+- 动态验证允许 `Requirements-based test`、`Fault injection test` 或 `Requirements-based test (fault injection)`。读取旧头时兼容 `Requirements-base test`、`Requirement-based test`。评审与静态分析在各自记录中管理。
+
+UT003 的故障是写成功后回读内容不匹配，并非写接口返回错误。应核对写入值、读回 AGING_OFF、定时器零调用。用例头标明需求分析与错误推测，验证采用基于需求的故障注入。没有原工程夹具和运行报告前只能列为 NE。
+
+### 配置和执行证据
+
+`reviewed.json` 的每条已确认记录可增加如下配置。函数名、两个编号和路径由生成器绑定，不允许通过 metadata 改写。标签只描述测试，不会自动配置桩或创建断言。
+
+```json
+{
+  "metadata": {
+    "Case Design Method": "Equivalence Classes + Boundary Values",
+    "Test Method": "Requirements-based test",
+    "Test Goal": "Reject the first integer below the valid range."
+  }
+}
 ```
-<Function ID>_UT<SEQ>
-```
 
-Example: `SWDD_CHARGE_F001_UT001`
-
-未提供正式 Function ID 或前缀时使用 `LOCAL_F001_UT001` 等草稿编号，并在交付前确认项目编号。正式 ID、配置前缀和本地编号在设计文档及两种骨架中必须一致。
-
-### Design Methods
-
-由真实接口和源码选择，可组合需求驱动、等价类、边界值、错误推测和故障注入。每种方法写明实际数据及选择理由；不能按用例序号分配，不能把正常 return 认作异常，把 break 认作首次成功，或把一次回边认作重试耗尽。
-
-生成器只给出待复核的需求分析草稿，不自动安排静态分析或资源占用测试。所有候选路径需核对可行性，并根据参数和依赖补充独立用例。
-
-### Test Environments
-
-环境默认 TBD，按真实工程确认 host、SIL、PIL 或 HIL。只有主机上的 mock 测试时，不声称已经验证硬件行为或实机时序。
-
-### LLM Enrichment Rules
-
-The agent should fill in for each test case:
-
-1. **Test Goal:** Read the path conditions from `analysis.json`. Describe what this specific path verifies. Example: "Verify temperature state transition from INIT to 400W on first cycle, charge_enter_shutdown NOT called."
-2. **Precondition:** From path conditions + function logic, state the initial state and mock setup.
-3. **Action:** The specific function call with concrete argument values.
-4. **Expected Result:** What assertions should pass.
-5. **Post-condition:** Final state after test execution.
+提取器处理本技能生成的独立 `TEST`、`TEST_F`、`TEST_P` 声明与 `.tst` 格式，不执行宏展开。GTest XML 以 `case_id` 属性或同名 testcase 关联，原始边记录仍用短横线。实测路径不符记 FAIL，跳过记 SKIP；缺执行证据保持 NE，没有插桩则实测路径留空。VectorCAST 原生结果未对接，保留 NE。不要把草稿提交为已验证用例。
 
 ## 骨架补齐规则
 

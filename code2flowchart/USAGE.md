@@ -187,24 +187,28 @@ AI 按[时序集成测试模式](references/integration-test-design.md)撰写所
 | Criticality | 5 |
 ```
 
-## UT 文档格式 / UT Document Format
+## 用例头与规格表
 
-```markdown
-# Unit Test Design: charge_i2c_send
+正式单函数编号用 `--function-id SWDD_MCU_Engineering_F002 --soc MCU`，两轮生成都传相同参数。
+`Function ID` 来自 DD，`Test Case No` 为平台、函数编号及三位用例序号。缺正式编号时保留 LOCAL。
+用例头的 `Sequence` 是完整边序列（例如 `1_2_3_4_5_12`），不等于路径 ID 或用例编号。
+字段、方法枚举、审核要求见[单元测试设计](references/unit-test-design.md#用例头与追溯)。
 
-| # | Test Case ID | Sequence | Design Method | Test Method | Goal |
-|---|-------------|----------|---------------|-------------|------|
-| 1 | SWDD_CHARGE_F001_UT001 | 1-2-3-4-5-6-7-9-10-3-4-12-13-14 | Error Guessing | Walk-through | Verify retry-and-break path |
-| 5 | SWDD_CHARGE_F001_UT005 | 1-2-3-4-12-13-14 | Error Guessing | Requirement-based test | Verify immediate success path |
+从仓库根目录运行以下示例；两个文件描述同一条 UT003，导出一行，两个框架均未执行：
 
-### UT001: SWDD_CHARGE_F001_UT001
-- **Sequence:** 1-2-3-4-5-6-7-9-10-3-4-12-13-14
-- **Test Goal:** Verify retry-and-break path...
-- **Precondition:** lpi2c_send returns non-OK first, then OK on retry
-- **Action:** Call charge_i2c_send(chip=0x50, reg=0x00, data=0x1234)
-- **Expected Result:** Returns LPI2C_STATUS_OK
-- **Post-condition:** status == LPI2C_STATUS_OK
+```powershell
+python code2flowchart/scripts/ut_spec.py code2flowchart/examples/eng_aging_start.ut.cpp.in code2flowchart/examples/eng_aging_start.tst -o UT-spec.xlsx
 ```
+
+实际项目用带头的 GTest 源、VectorCAST 脚本和同一构建的 XML：
+
+```powershell
+python code2flowchart/scripts/ut_spec.py output/clamp_value/clamp_value.ut.cpp output/clamp_value/clamp_value.tst --junit results.xml -o UT-spec.csv
+```
+
+可只给一种框架。不带 `--junit` 只提取设计，结果为 NE。`.csv`（UTF-8 BOM）和 `.json` 只需 Python 3.10+。
+`.xlsx` 需可调用的 Node.js 和项目或 Codex 桌面环境中的 `@oai/artifact-tool`，按 Function ID 分表并回读校验。
+也可把 JSON 交给 `node code2flowchart/scripts/ut_spec_xlsx.mjs UT-spec.json UT-spec.xlsx previews` 输出预览。
 
 ## 完整产物清单 / Complete Artifact List
 

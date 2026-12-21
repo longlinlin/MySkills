@@ -1,0 +1,17 @@
+-- /**
+--  * @Function Name: eng_aging_start
+--  * @Test Case No: MCU_SWDD_MCU_Engineering_F002_UT003
+--  * @Sequence: 1_2_3_4_5_12
+--  * @Case Design Method: Analysis of requirements + Error Guessing
+--  * @Test Method: Requirements-based test (fault injection)
+--  * @Test Environment: software-in-the-loop
+--  * @Function ID: SWDD_MCU_Engineering_F002
+--  * @Test Goal: Verify aging does not start when the flag readback is not AGING_ON.
+--  * @Pre condition: EOL is OFF; EEPROM write succeeds but readback returns AGING_OFF.
+--  * @Action: Call eng_aging_start()
+--  * @Expected Result: Write AGING_ON once, read AGING_OFF once and exit without starting aging.
+--  * @Post condition: tm_timer_create_x is NOT called.
+--  */
+-- DRAFT MCU_SWDD_MCU_Engineering_F002_UT003: eng_aging_start
+-- 示例待绑定：EOL_OFF，写成功，回读 AGING_OFF，期望 tm_timer_create_x 调用 0 次。
+-- 未提供被测单元和桩接口，不能导入为可执行用例。
