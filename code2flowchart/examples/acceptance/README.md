@@ -4,6 +4,8 @@
 
 旧版图形基线以 `--joined` 复现，验证隐形锚点兼容性。默认直连模式的控制流、端点及编号另见 `tests/test_control_flow.py`。
 
+另见[双阶段轮询的端到端验收记录](polling-ut-review.md)：从图路径到 GTest、VectorCAST 脚本回放和 Excel 的实测结果，以及草稿误关联 XML 的复现步骤。该记录不属于下方三个图形基线。
+
 ## 三个图形基线
 
 | 样例 | 验证重点 | 产物 |
