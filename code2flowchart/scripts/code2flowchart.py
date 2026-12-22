@@ -2367,12 +2367,15 @@ def edge_number(label: str) -> int:
     return int(match.group(1)) if match else 0
 
 
-def enumerate_function_paths(graph: FlowGraph, max_paths_per_function: int = 200) -> list[FunctionPaths]:
+def enumerate_function_paths(graph: FlowGraph, max_paths_per_function: int = 200,
+                             loop_unroll: int = 1) -> list[FunctionPaths]:
+    if not 0 <= loop_unroll <= 32:
+        raise ValueError("loop_unroll must be 0..32")
     results: list[FunctionPaths] = []
     outgoing: dict[str, list[tuple[int, Edge]]] = {}
     loop_limits: dict[str, int] = {}
     for idx, edge in enumerate(graph.edges):
-        # 同一循环的多条直接回边共用一次展开额度，避免额外枚举多轮路径。
+        # 同一循环的直接回边共用展开额度，独立循环分别计数。
         if edge.backward and edge.label.endswith(" loop"):
             idx = loop_limits.setdefault(edge.target, idx)
         outgoing.setdefault(edge.source, []).append((idx, edge))
@@ -2387,7 +2390,7 @@ def enumerate_function_paths(graph: FlowGraph, max_paths_per_function: int = 200
         steps: list[PathStep] = []
         reason = ""
         # 用显式栈保存分支游标。回边次数限制已经保证终止，不再按边数截断长循环。
-        initial = (fn.start_id, frozenset())
+        initial = (fn.start_id, ())
         active = {initial}
         stack = [(initial, iter(outgoing.get(fn.start_id, [])))]
         budget = max(100000, len(graph.edges) * max_paths_per_function * 4)
@@ -2411,7 +2414,7 @@ def enumerate_function_paths(graph: FlowGraph, max_paths_per_function: int = 200
                 reason = "exploration limit"
                 break
             edge_idx, edge = item
-            if edge.backward and edge_idx in used:
+            if edge.backward and used.count(edge_idx) >= loop_unroll:
                 continue
             source = nodes[edge.source]
             target = nodes[edge.target]
@@ -2419,7 +2422,7 @@ def enumerate_function_paths(graph: FlowGraph, max_paths_per_function: int = 200
                 continue
             next_used = used
             if edge.backward:
-                next_used = used | {edge_idx}
+                next_used = used + (edge_idx,)
             next_state = (edge.target, next_used)
             if next_state in active:
                 reason = "unmarked cycle"
@@ -2431,13 +2434,13 @@ def enumerate_function_paths(graph: FlowGraph, max_paths_per_function: int = 200
     return results
 
 
-def write_paths_report(path: Path, function_paths: list[FunctionPaths]) -> None:
+def write_paths_report(path: Path, function_paths: list[FunctionPaths], loop_unroll=1) -> None:
     lines = ["# Function branch paths / 函数分支路径", ""]
     lines.append(
-        "Each path is a Start-to-End edge-number sequence. Loop back edges are expanded at most once per path."
+        f"Start-to-End edge sequences. Back-edge budget per loop per path: {loop_unroll}."
     )
     lines.append(
-        "每条路径是一个 Start-to-End 的边号序列。循环回边每条路径最多展开一次。"
+        f"每条路径是一个 Start-to-End 的边号序列。每个循环的回边最多展开 {loop_unroll} 次，不是实际执行次数。"
     )
     lines.append("")
     lines.append(
@@ -3058,7 +3061,7 @@ def write_report(
 def optimize_rendered(graph, functions, detail_level, weights, report_path: Path):
     """在临时目录试排，校验实际导出的 XML 和 SVG，最后只交付选中的布局。"""
     from tempfile import TemporaryDirectory
-    from layout_model import FEATURES, choose_layout
+    from layout_model import FEATURES, choose_layout, return_quality
     from validate import check_page, overlap
 
     trials = []
@@ -3087,9 +3090,12 @@ def optimize_rendered(graph, functions, detail_level, weights, report_path: Path
                 if box[0] < x or box[1] < y or cx + w / 2 > x + width or cy + 8 > y + height:
                     clipped += 1
             layouts.append(candidate)
-            trials.append({"metrics": dict(zip(FEATURES, features)), "warnings": warnings,
+            metrics = dict(zip(FEATURES, features))
+            metrics.update(return_quality(candidate, edge_points))
+            metrics["missing_jump_bridges"] = sum("missing jump bridge" in w for w in warnings)
+            trials.append({"metrics": metrics, "warnings": warnings,
                            "svg_clipped": clipped, "svg_label_overlaps": collisions})
-            return len(warnings) + clipped + collisions
+            return (len(warnings) + clipped + collisions, metrics["missing_jump_bridges"])
 
         candidates = layout_candidates(graph, functions, detail_level)
         best = choose_layout(candidates, edge_points, weights, audit)
@@ -3119,6 +3125,7 @@ def convert(
     self_task_handle: str | None = None,
     function_id: str | None = None,
     soc: str | None = None,
+    loop_unroll: int = 1,
 ) -> dict[str, Path]:
     functions = parse_source(source, defined_macros, undefined_macros, allow_partial=allow_partial)
     if not functions:
@@ -3202,9 +3209,9 @@ def convert(
         write_svg(graph, all_paths["svg"])
 
     needs_paths = bool(requested & {"paths", "report", "analysis"})
-    function_paths = enumerate_function_paths(graph) if needs_paths else []
+    function_paths = enumerate_function_paths(graph, loop_unroll=loop_unroll) if needs_paths else []
     if "paths" in requested:
-        write_paths_report(all_paths["paths"], function_paths)
+        write_paths_report(all_paths["paths"], function_paths, loop_unroll)
 
     ok, message = validate_drawio(all_paths["drawio"])
     if "report" in requested:
@@ -3212,6 +3219,7 @@ def convert(
     if "analysis" in requested:
         analysis = build_analysis(source, functions, graph, function_paths, paths, ok, message)
         for item in analysis["functions"]:
+            item["loop_unroll"] = loop_unroll
             if function_id:
                 item["function_id"] = function_id
             if soc:
@@ -3254,6 +3262,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mermaid", action="store_true", help="Also generate Mermaid text")
     parser.add_argument("--plantuml", action="store_true", help="Also generate PlantUML source (.puml, DOT mode)")
     parser.add_argument("--paths", action="store_true", help="Also generate the path report")
+    parser.add_argument("--loop-unroll", type=int, choices=range(33), default=1, metavar="0..32",
+                        help="Back-edge traversals per loop per path (default 1)")
     parser.add_argument("--report", action="store_true", help="Also generate the conversion report")
     parser.add_argument("--analysis", action="store_true", help="Also generate analysis JSON")
     parser.add_argument("--validate", action="store_true", help="Run structural validation on the .drawio after generation")
@@ -3322,6 +3332,7 @@ def main(argv: list[str] | None = None) -> int:
             self_task_handle=args.self_task_handle,
             function_id=args.function_id,
             soc=args.soc,
+            loop_unroll=args.loop_unroll,
         )
     except Exception as exc:
         print(f"Conversion failed: {exc}", file=sys.stderr)

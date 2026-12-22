@@ -246,6 +246,9 @@ def geometry_warnings(cells, ids, parents):
             (ia, pa, ends_a), (ib, pb, ends_b) = routed[i], routed[j]
             if routes_cross(pa, pb):
                 warns.append(f"edges {ia!r} and {ib!r} cross")
+                # 真正穿过另一条线才需要桥弧，共同端点不属于交叉。
+                if not any("jumpStyle=arc" in ids[eid].get("style", "").split(";") for eid in (ia, ib)):
+                    warns.append(f"edges {ia!r} and {ib!r}: missing jump bridge")
             shared_node_x = []
             for node_id in ends_a & ends_b:
                 node = ids.get(node_id)

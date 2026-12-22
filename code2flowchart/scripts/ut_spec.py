@@ -8,6 +8,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree as ET
 
+from ut_evidence import verify
+
 
 FIELDS = (
     "Function Name", "Test Case No", "Sequence", "Case Design Method",
@@ -21,7 +23,8 @@ TEST_METHODS = (
     "Requirements-based test", "Fault injection test", "Requirements-based test (fault injection)",
 )
 EXTRA = ("Requirement ID", "GTest Source", "VectorCAST Source", "GTest Result",
-         "Observed Sequence", "VectorCAST Result")
+         "Observed Sequence", "VectorCAST Result", "Actual Result", "Failure Reason",
+         "Evidence Status", "Run ID", "Revision", "Path Result", "Actual Calls")
 IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*"
 
 
@@ -99,12 +102,12 @@ def parse_header(body):
     return fields
 
 
-GTEST = re.compile(r"^[ \t]*TEST(?:_F|_P)?\s*\(\s*\w+\s*,\s*(\w+)\s*\)", re.M)
+GTEST = re.compile(r"^[ \t]*TEST(?:_F|_P)?\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)", re.M)
 VCAST = re.compile(r"^(?:TEST\.NAME:\s*|-- DRAFT )(\w+)", re.M)
 HEADER = re.compile(r"^[ \t]*/\*\*(.*?)\*/", re.M | re.S)
 
 
-def extract(path):
+def extract(path, declarations_by_id=None):
     """用例必须紧跟注释，缺头或错位时停止，禁止向后搜索并误配。"""
     script = path.suffix.lower() == ".tst"
     source = path.read_text(encoding="utf-8-sig")
@@ -116,7 +119,7 @@ def extract(path):
     if not names or len(names) != len(headers):
         raise ValueError(f"{path}: {len(names)} tests, {len(headers)} case headers")
     seen = set()
-    for header, declaration in zip(headers, names):
+    for index, (header, declaration) in enumerate(zip(headers, names)):
         location = f"{path.name}:{source.count(chr(10), 0, header.start()) + 1}"
         gap = source[header.end():declaration.start()].strip()
         if header.end() > declaration.start():
@@ -130,57 +133,111 @@ def extract(path):
             fields = parse_header(header[1])
         except ValueError as exc:
             raise ValueError(f"{location}: {exc}") from exc
-        number = declaration[1]
+        number = declaration[1] if script else declaration[2]
         if fields["Test Case No"] != number or number in seen:
             raise ValueError(f"{location}: mismatched or duplicate ID {number}")
         seen.add(number)
+        if not script and declarations_by_id is not None:
+            end = headers[index+1].start() if index+1 < len(headers) else len(source)
+            body = source[declaration.end():end]
+            draft = re.search(r"\bGTEST_SKIP\s*\(", body) or declaration[1].startswith("DISABLED_")
+            line = source.count("\n", 0, declaration.start()) + 1
+            declarations_by_id[number] = (path.resolve(), declaration[1], line, bool(draft))
         yield fields, location
 
 
-def attach_results(rows, xml):
-    """只关联确实属于 GTest 源文件的结果；未运行和缺失数据不得推断为通过。"""
+def attach_results(rows, xml, declarations, record):
+    """来源和运行身份先于结论；没有清单时只保留诊断信息，不能推断通过。"""
     seen = set()
-    for test in ET.parse(xml).iter("testcase"):
-        props = {p.get("name"): p.get("value", "") for p in test.findall("properties/property")}
+    tests = list(ET.parse(xml).iter("testcase"))
+    if record:
+        failed = any(t.find("failure") is not None or t.find("error") is not None for t in tests)
+        if failed != bool(record["exit_code"]):
+            raise ValueError("test process exit code and XML disagree")
+    for test in tests:
+        props = {}
+        for item in test.findall("properties/property"):
+            key = item.get("name")
+            if not key or key in props:
+                raise ValueError("duplicate or unnamed XML property")
+            props[key] = item.get("value", "")
         name = test.get("name", "")
-        # CTest 可在用例名前附加夹具名；不按数字尾号模糊匹配。
         bare_name = name.rsplit(".", 1)[-1]
         number = props.get("case_id", bare_name)
-        if re.fullmatch(r"\w+_UT[0-9]{3}", bare_name) and bare_name != number:
+        if bare_name != number:
             raise ValueError("XML case_id mismatch: " + name)
-        if number not in rows or not rows[number]["GTest Source"]:
+        if number not in declarations:
+            if record:
+                raise ValueError("unexpected XML case: " + number)
             continue
         if number in seen:
             raise ValueError("duplicate XML result: " + number)
         seen.add(number)
         row = rows[number]
+        path, suite, line, draft = declarations[number]
         observed = props.get("observed_edges", "").replace("-", "_")
         expected = props.get("expected_edges", "").replace("-", "_")
         if expected and expected != row["Sequence"]:
             raise ValueError("stale XML expected_edges: " + number)
+        failures = test.findall("failure") + test.findall("error")
+        skipped = (test.find("skipped") is not None or test.get("status") == "notrun"
+                   or test.get("result") in ("skipped", "suppressed", "notrun"))
+        if record:
+            if (test.get("classname") != suite or name not in (number, suite + "." + number)
+                    or test.get("line") != str(line) or not test.get("file")
+                    or (Path(record["cwd"]) / test.get("file")).resolve() != path):
+                raise ValueError("XML file, line or fixture mismatch: " + number)
+            row["Run ID"] = record["run_id"]
+            row["Revision"] = record["revision"]
+            row["Evidence Status"] = "BOUND"
+        else:
+            row["Evidence Status"] = "UNVERIFIED"
         row["Observed Sequence"] = observed
-        if test.find("failure") is not None or test.find("error") is not None:
+        row["Actual Result"] = props.get("actual_result", props.get("original_return", props.get("original_state", "")))
+        row["Actual Calls"] = props.get("actual_calls", props.get("original_calls", ""))
+        row["Path Result"] = "NE"
+        if observed:
+            row["Path Result"] = "MATCH" if observed == row["Sequence"] else "MISMATCH"
+        if failures:
             result = "FAIL"
-        elif (test.find("skipped") is not None or test.get("status") == "notrun"
-              or test.get("result") in ("skipped", "suppressed", "notrun")):
+            row["Failure Reason"] = "\n".join(
+                f.get("message") or f.text or "GTest failure" for f in failures)[:4000]
+        elif skipped:
             result = "SKIP"
-        elif test.get("result", "completed") != "completed":
-            result = "NE"
+        elif draft:
+            result = "INVALID"
+            row["Failure Reason"] = "Draft or disabled test cannot pass"
         elif observed and observed != row["Sequence"]:
             result = "FAIL"
+            row["Failure Reason"] = "Observed path differs from Sequence"
+        elif not record:
+            result = "NE"
+        elif test.get("status") != "run" or test.get("result") != "completed":
+            result = "INVALID"
+            row["Failure Reason"] = "Incomplete XML execution status"
+        elif (props.get("trace_required") == "1" or "observed_edges" in props) and not observed:
+            result = "INVALID"
+            row["Failure Reason"] = "Missing required trace"
         else:
             result = "PASS"
         row["GTest Result"] = result
     if not seen:
         raise ValueError("no matching GTest results in " + str(xml))
+    if record and seen != set(declarations):
+        raise ValueError("missing GTest cases in XML")
 
 
-def collect(files, xml=None):
+def collect(files, xml=None, manifest=None):
+    files = list(files)
+    if manifest and not xml:
+        raise ValueError("--manifest requires --junit")
+    record = verify(manifest, files, xml) if manifest else None
+    declarations = {}
     rows = {}
     functions = {}
     for path in files:
         source = "VectorCAST Source" if path.suffix.lower() == ".tst" else "GTest Source"
-        for fields, location in extract(path):
+        for fields, location in extract(path, declarations):
             number = fields["Test Case No"]
             function_id = fields["Function ID"]
             name = functions.setdefault(function_id, fields["Function Name"])
@@ -191,6 +248,8 @@ def collect(files, xml=None):
                 rows[number].update(fields)
                 rows[number]["GTest Result"] = "NE"
                 rows[number]["VectorCAST Result"] = "NE"
+                rows[number]["Path Result"] = "NE"
+                rows[number]["Evidence Status"] = "NE"
             row = rows[number]
             for key in (*FIELDS, "Requirement ID"):
                 if fields.get(key, "") != row[key]:
@@ -201,7 +260,7 @@ def collect(files, xml=None):
                 row[source] += "; "
             row[source] += location
     if xml:
-        attach_results(rows, xml)
+        attach_results(rows, xml, declarations, record)
     return list(rows.values())
 
 
@@ -236,10 +295,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sources", nargs="+", type=Path)
     parser.add_argument("--junit", type=Path, help="GTest XML")
+    parser.add_argument("--manifest", type=Path, help="Build and run evidence required for PASS")
     parser.add_argument("-o", "--output", required=True, type=Path, help="CSV, JSON or XLSX")
     args = parser.parse_args()
     try:
-        rows = collect(args.sources, args.junit)
+        rows = collect(args.sources, args.junit, args.manifest)
         export(rows, args.output)
     except (OSError, ValueError, ET.ParseError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))

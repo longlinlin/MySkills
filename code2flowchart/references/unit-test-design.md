@@ -167,7 +167,7 @@ UT003 的故障是写成功后回读内容不匹配，并非写接口返回错�
 }
 ```
 
-提取器处理本技能生成的独立 `TEST`、`TEST_F`、`TEST_P` 声明与 `.tst` 格式，不执行宏展开。GTest XML 以 `case_id` 属性或同名 testcase 关联，原始边记录仍用短横线。实测路径不符记 FAIL，跳过记 SKIP；缺执行证据保持 NE，没有插桩则实测路径留空。VectorCAST 原生结果未对接，保留 NE。不要把草稿提交为已验证用例。
+提取器处理本技能生成的独立 `TEST`、`TEST_F`、`TEST_P` 声明与 `.tst` 格式，不执行宏展开。GTest XML 以 `case_id` 属性或同名 testcase 关联，原始边记录仍用短横线。实测路径不符记 FAIL，跳过记 SKIP；缺执行证据保持 NE，没有插桩则实测路径留空。VectorCAST 原生结果未对接，保留 NE。不要把草稿提交为已验证用例。 正式 PASS 还需提供构建前输入快照和本次执行清单，详见[主机夹具与证据绑定](ut-evidence-and-fixtures.md)。编号相同的旧 XML 不构成当前测试已通过的证据。
 
 ## 骨架补齐规则
 

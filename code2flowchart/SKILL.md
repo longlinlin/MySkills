@@ -38,7 +38,7 @@ python code2flowchart/scripts/code2flowchart.py source.c --function target -o ou
 - 默认仅 `output/target/target.drawio`。按需求选择 `--mermaid`（`.mmd`）、`--plantuml`（`.puml`，DOT 模式）或两者。三者共用一张控制流图，自动布局可以不同。多格式检查方法见[本机渲染](references/flowchart-conventions.md#多格式产物与本机渲染)。
 - `--detail-level standard` 展开三段式循环，合并连续初始化和赋值；`overview` 可收紧无跳转的循环头；`detailed` 分开普通语句。各模式均不得替换循环体或删掉退出路径。
 - `--svg`、`--preview` 是脚本自身的预览。缺少 Pillow 时保留 SVG 并提示，显式请求 PNG 的 CLI 返回非零。预览不能代替原生 draw.io 渲染。
-- 覆盖分析按需加 `--paths --analysis --report`。路径枚举不做数据流分析，每条回边最多展开一次，每函数默认最多列 200 条；既可能有不可行路径，也可能漏掉多轮循环。不可当作完整覆盖率或可达路径总数。
+- 覆盖分析按需加 `--paths --analysis --report`。路径枚举不做数据流分析，每个循环默认展开一次回边，可用 `--loop-unroll 0..32` 调整，每函数默认最多列 200 条；既可能有不可行路径，也可能漏掉多轮循环。不可当作完整覆盖率或可达路径总数。
 - 测试先看[代码与测试检查规则](references/code-test-checklists.md)。DD/UT 参见[单元测试设计](references/unit-test-design.md)，接口与时序参见[集成测试设计](references/integration-test-design.md)。骨架属于草稿，不代表实际执行。`--dd`、`--ut` 从本次分析生成，可加 `--project-prefix`。`--all` 含两种文本图、预览、报告、校验及 DD/UT，普通绘图不要默认开启。Dify 集成参见[配置](references/dify-agent-setup.md)。
 
 ## 验收
@@ -47,7 +47,7 @@ python code2flowchart/scripts/code2flowchart.py source.c --function target -o ou
 
 默认紧凑直连，按节点边界压缩留白，多路合流保留独立折线。复杂单函数已有本地评分权重时，可按[训练与使用](USAGE.md#本地布局评分)指定 `--layout-model`，复核交叉、穿框、共线及标签。未指定不加载模型，不自动训练或联网。
 
-复杂单函数建议加 `--auto-layout`：逐个渲染候选并检查 XML 和 SVG，读取 `.layout.json` 中的选中项和残留问题。文字边界是估算，仍需查看原生图。
+复杂单函数建议加 `--auto-layout`：逐个渲染候选并检查 XML 和 SVG，读取 `.layout.json` 中的选中项和残留问题。核对 `missing_jump_bridges`、`long_return_edges`、`return_excess_px` 和 `merge_density`；真合流不加桥，长线和拥挤需目视判断。文字边界是估算，仍需查看原生图。
 
 ## 从路径到单测
 
@@ -56,6 +56,10 @@ python code2flowchart/scripts/code2flowchart.py source.c --function target -o ou
 每个 GTest 和 VectorCAST 用例上方都要有[统一的 12 字段用例头](references/unit-test-design.md#用例头与追溯)。核对 DD 编号、用例名与完整边序列，区分设计方法和动态验证方法。需要表格时用 [ut_spec.py](scripts/ut_spec.py) 从实际测试文件提取 CSV、JSON 或按函数分表的 Excel，参见[导出命令](USAGE.md#用例头与规格表)。不能把静态检查、主机回放或未执行示例记为测试通过。
 
 未复核的路径在 GTest 保持跳过，在 .tst 只写注释。提供已确认的输入、预期和头文件后用 `--ut-cases` 绑定。记录生成、编译、执行、观测路径四个不同状态，只有真实插桩与断言才可报告实测路径。VectorCAST 环境不可用时写明未导入或未执行。
+
+涉及字节缓冲区、结构体指针、全局状态、静态桩、虚拟时钟、超时边界或执行结论时，先读[主机夹具与证据绑定](references/ut-evidence-and-fixtures.md)。用 `ut_fixture.py` 从审核过的场景生成 C 桩和两套测试，禁止按当前实现反推行为预期。构建前用 `ut_evidence.py prepare`，显式执行可信的主机测试用 `run`，再用 `ut_spec.py --junit ... --manifest ...`。无清单的 XML 不能给出 PASS；实测路径匹配不代表行为正确。
+
+需验证断言有效性时，对可信的单函数主机快照做[定点变异](references/ut-evidence-and-fixtures.md#定点变异)。先检查未改动的基线；再分别改变条件、实参、字段写回或返回值。区分断言检出、未检出和未完成，不能把编译错误当成检出，也不能把变异结果当成原函数的测试结果。
 
 1. 必须通过 `--validate` 或 `python code2flowchart/scripts/validate.py output/target/target.drawio`。非零退出码先排查；警告逐项核实。`--strict` 可将警告视为失败，`--score` 比较同一张图的不同布局，越低越好。XML 合法不证明语义正确。
 2. 对照源代码逐条追踪首轮不进入、正常一轮、跳转、提前返回和清理路径，只检查真实存在的分支。检查 Start、End 和所有箭头方向，不能凭空添加到 End 的路径。未解析到函数时停止，不交付空图。

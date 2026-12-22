@@ -26,6 +26,8 @@ const columns = [
   ["Expected Result", 342], ["Post condition", 334], ["Requirement ID", 176],
   ["GTest Result", 148], ["Observed Sequence", 312], ["VectorCAST Result", 185],
   ["GTest Source", 245], ["VectorCAST Source", 280],
+  ["Actual Result", 180], ["Failure Reason", 400], ["Evidence Status", 172],
+  ["Run ID", 285], ["Revision", 230], ["Path Result", 145], ["Actual Calls", 135],
 ];
 const groups = new Map();
 const seen = new Set();
@@ -43,7 +45,7 @@ for (const row of rows) {
 
 const book = Workbook.create();
 const matrices = new Map();
-const used = new Set();
+const used = new Set(["requirement trace"]);
 for (const [id, group] of groups) {
   // Excel 的长表名可能有相同的前 31 个字符，保留完整编号列。
   const base = id.replace(/[\\/?*:[\]]/g, "_");
@@ -59,13 +61,13 @@ for (const [id, group] of groups) {
   const matrix = [columns.map(([key]) => key)];
   for (const row of group) {
     matrix.push(columns.map(([key]) => {
-      const text = row[key];
+      const text = row[key] ?? "";
       if (typeof text !== "string" || text.length > 32767) throw new Error("Invalid " + key);
       return text.startsWith("=") ? "'" + text : text;
     }));
   }
   matrices.set(name, matrix);
-  const area = "A1:R" + matrix.length;
+  const area = "A1:Y" + matrix.length;
   const range = sheet.getRange(area);
   range.values = matrix;
   const table = sheet.tables.add(area, true, "Cases" + used.size);
@@ -78,11 +80,12 @@ for (const [id, group] of groups) {
   for (const [i, [, width]] of columns.entries()) {
     sheet.getRangeByIndexes(0, i, matrix.length, 1).format.columnWidthPx = width;
   }
-  const header = sheet.getRange("A1:R1");
+  const header = sheet.getRange("A1:Y1");
   header.format.fill = "#125958";
   header.format.font = { name: "Helvetica Neue", size: 10, bold: true, color: "#FFFFFF" };
   header.format.rowHeightPx = 38;
   sheet.getRange("N1:R1").format.fill = "#344D65";
+  sheet.getRange("S1:Y1").format.fill = "#604020";
   for (let r = 1; r < matrix.length; r++) {
     const data = sheet.getRangeByIndexes(r, 0, 1, columns.length);
     data.format.fill = r % 2 ? "#FFFFFF" : "#F0F6F6";
@@ -90,19 +93,53 @@ for (const [id, group] of groups) {
     let lines = 2;
     for (const [i, value] of matrix[r].entries()) {
       const units = value.replace(/[^\x00-\x7F]/g, "xx").length;
-      lines = Math.max(lines, Math.ceil(8.4 * units / (columns[i][1] - 16)));
+      lines = Math.max(lines, Math.ceil(8.4 * units / (columns[i][1] - 16)) + value.split("\n").length - 1);
     }
     data.format.rowHeightPx = Math.min(540, 16 + 19 * lines);
     for (const col of [13, 15]) {
       const status = matrix[r][col];
       const cell = sheet.getRangeByIndexes(r, col, 1, 1);
-      const color = { PASS: "#116047", FAIL: "#A52627", NE: "#536476", SKIP: "#835A00" };
+      const color = { PASS: "#116047", FAIL: "#A52627", NE: "#536476", SKIP: "#835A00",
+                      INVALID: "#A52627", BLOCKED: "#835A00" };
       cell.format.font = { name: "Helvetica Neue", size: 10, bold: true, color: color[status] };
     }
   }
   sheet.freezePanes.freezeRows(1);
   sheet.freezePanes.freezeColumns(2);
 }
+
+// 独立展示需求到用例的映射；未提供正式需求时不可用 DD 编号冒充。
+const traceName = "Requirement Trace";
+const trace = book.worksheets.add(traceName);
+const traceKeys = ["Requirement ID", "Function ID", "Function Name", "Test Case No",
+                   "GTest Result", "Path Result", "Evidence Status", "VectorCAST Result"];
+const traceData = [traceKeys];
+for (const row of rows) {
+  const requirements = (row["Requirement ID"] || "").split(";").map(s => s.trim()).filter(Boolean);
+  if (!requirements.length) requirements.push("UNMAPPED");
+  for (const requirement of new Set(requirements)) {
+    const values = traceKeys.map(key => row[key] || "NE");
+    values[0] = requirement;
+    traceData.push(values.map(text => text.startsWith("=") ? "'" + text : text));
+  }
+}
+const traceArea = "A1:H" + traceData.length;
+trace.getRange(traceArea).values = traceData;
+const traceTable = trace.tables.add(traceArea, true, "RequirementLinks");
+traceTable.style = "TableStyleLight1";
+traceTable.showFilterButton = true;
+trace.getRange(traceArea).format = {
+  font: { name: "Helvetica Neue", size: 10, color: "#1C3240" },
+  wrapText: true, verticalAlignment: "center", horizontalAlignment: "left",
+};
+trace.getRange(traceArea).format.rowHeightPx = 42;
+trace.getRange("A1:H1").format.fill = "#125958";
+trace.getRange("A1:H1").format.font = { name: "Helvetica Neue", size: 10, bold: true, color: "#FFFFFF" };
+for (const [i, width] of [186, 223, 175, 325, 140, 145, 170, 178].entries()) {
+  trace.getRangeByIndexes(0, i, traceData.length, 1).format.columnWidthPx = width;
+}
+trace.freezePanes.freezeRows(1);
+matrices.set(traceName, traceData);
 
 await fs.mkdir(path.dirname(output), { recursive: true });
 const file = await SpreadsheetFile.exportXlsx(book);
@@ -112,18 +149,19 @@ console.log((await saved.inspect({ kind: "sheet", include: "id,name", maxChars: 
 if (previews) await fs.mkdir(previews, { recursive: true });
 for (const [name, matrix] of matrices) {
   const sheet = saved.worksheets.getItem(name);
-  const actual = sheet.getRange("A1:R" + matrix.length).values;
+  const actual = sheet.getRangeByIndexes(0, 0, matrix.length, matrix[0].length).values;
   for (const [r, row] of matrix.entries()) {
     for (const [c, text] of row.entries()) {
       const value = actual[r][c] ?? "";
       if (value !== text && !(text.startsWith("'=") && value === text.slice(1))) {
-        throw new Error("XLSX mismatch: " + name + " row " + (r + 1) + " " + columns[c][0]);
+        throw new Error("XLSX mismatch: " + name + " row " + (r + 1) + " " + matrix[0][c]);
       }
     }
   }
   console.log(name, matrix.length - 1, "cases verified");
   if (!previews) continue;
-  for (const [start, end] of [["A", "E"], ["F", "I"], ["J", "M"], ["N", "R"]]) {
+  const spans = name === traceName ? [["A", "H"]] : [["A", "E"], ["F", "I"], ["J", "M"], ["N", "R"], ["S", "Y"]];
+  for (const [start, end] of spans) {
     const preview = await saved.render({
       sheetName: name, range: start + "1:" + end + Math.min(matrix.length, 5),
       scale: 1, format: "png",

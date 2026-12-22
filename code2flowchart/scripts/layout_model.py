@@ -89,6 +89,30 @@ def measure(graph, edge_points) -> tuple:
             invalid_bends, round(detour, 5), round(length / 1000, 5))
 
 
+def return_quality(graph, edge_points):
+    """按节点高度归一化长返回线，衡量同一入口附近的平行汇入线密度。"""
+    excess = long_count = crowded = 0
+    entrances = {}
+    for edge in graph.edges:
+        points = edge_points(graph, edge)
+        if edge.label.endswith(" return"):
+            length = sum(math.dist(a, b) for a, b in zip(points, points[1:]))
+            limit = max(480, 8 * graph.node(edge.source).h)
+            if length > limit:
+                long_count += 1
+                excess += length - limit
+        if len(points) >= 2:
+            # 区分不同入口方向。同一端口的折点越接近，线号越难分辨。
+            port = (edge.target, *points[-1])
+            arrivals = entrances.setdefault(port, [])
+            for other in arrivals:
+                if math.dist(other, points[-2]) < 24:
+                    crowded += 1
+            arrivals.append(points[-2])
+    return {"long_return_edges": long_count, "return_excess_px": round(excess, 2),
+            "merge_density": crowded}
+
+
 def load_weights(path: Path) -> list[float]:
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
@@ -129,7 +153,10 @@ def choose_layout(candidates, edge_points, weights, audit=None):
         if weights:
             cost = sum(value * weight for value, weight in zip(features, weights))
         # 先比较渲染缺陷及结构性问题，再由评分器权衡标签和线长。
-        score = (defects, features[:4], cost)
+        quality = return_quality(graph, edge_points)
+        # 额外的可读性评分与训练特征分离，旧权重不需要重新解释。
+        penalty = quality["return_excess_px"] / 480 + quality["merge_density"]
+        score = (defects, features[:4], features[5:7], penalty, cost)
         if best_score is None or score < best_score:
             best_score = score
             best = graph

@@ -79,7 +79,7 @@ class SpecTests(unittest.TestCase):
         xml = self.base / "results.xml"
         for child, status in (
             ("<skipped/>", "SKIP"), ("<failure/>", "FAIL"), ("<error/>", "FAIL"),
-            ('<properties><property name="observed_edges" value="1-2-3-4-5-12"/></properties>', "PASS"),
+            ('<properties><property name="observed_edges" value="1-2-3-4-5-12"/></properties>', "NE"),
             ('<properties><property name="observed_edges" value="1-2-3-12"/></properties>', "FAIL"),
         ):
             xml.write_text(f'<testsuite><testcase name="Engineering.{self.number}">{child}</testcase></testsuite>')

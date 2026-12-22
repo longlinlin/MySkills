@@ -54,11 +54,12 @@ python code2flowchart/scripts/code2flowchart.py clamp.cpp --function clamp_value
 python code2flowchart/scripts/code2flowchart.py clamp.cpp --function clamp_value --auto-layout --validate --vcast-unit clamp --project-prefix DEMO --ut-cases reviewed.json -o output
 ```
 
-1. 第一条命令同时启用路径、分析和 UT。核对 `.paths.md`、`.analysis.json` 的 `paths_truncated` 和宏信息。回边仍按每个循环最多一次展开，默认最多 200 条完整 Start 到 End 路径；无完整出口的任务不能人为添加 End 路径。真实任务入口可用 `--function commtest --self-task-handle testTaskHandle` 明确当前任务句柄。普通未知句柄不表示本函数退出。
+1. 第一条命令同时启用路径、分析和 UT。核对 `.paths.md`、`.analysis.json` 的 `paths_truncated` 和宏信息。每个循环默认展开一次回边，可用 `--loop-unroll 3` 等调整至 0..32，默认最多 200 条完整 Start 到 End 路径；无完整出口的任务不能人为添加 End 路径。真实任务入口可用 `--function commtest --self-task-handle testTaskHandle` 明确当前任务句柄。普通未知句柄不表示本函数退出。
 2. 以 `.ut.template.json` 为基础单独维护 `reviewed.json`。填写 `header`（例如 `clamp.h`）。逐项确认 `cases` 内的 `inputs`（例如 `{"n":-2}`）、`expected`（例如 `-1`），确认可行后才将该项 `reviewed` 改为 `true`。保留源码哈希、函数、条件、路径和用例编号、边序列。源码或编号变化后重新核对，不能沿用旧映射。没有准备的记录可以删去，生成器仍会保留草稿。勿在生成的模板内维护已审用例。
-3. 第二条命令生成对应的 `.ut.cpp` 和 `.tst`。未确认项保持 GTest 跳过和 VectorCAST 注释；`.ut.c` 仍是 Unity 草稿。自动绑定只支持简单函数名、按值整数参数及整数返回值（假设项目 int 为 32 位，或显式 8/16/32 位定宽类型）。指针、浮点、依赖注入和副作用需手工夹具，不自动构造输入或预期。C 头文件需提供正确的 C++ 链接声明。
-4. 需要验证实际路径时，`trace` 可填 `{"reset":"trace_reset","read":"trace_edges"}`。由测试工程提供复位函数和返回以短横线连接的实测边号的 `const char* trace_edges()`，被测函数实际分支须有对应插桩。用 GoogleTest 编译运行并传 `--gtest_output=xml:results.xml`。核对 `path_id`、`expected_edges` 和 `observed_edges`。未设置 trace 时只断言返回值，不推断路径覆盖。
-5. VectorCAST 脚本把路径写入 TEST.NOTES，参数和返回值写入 TEST.VALUE 和 TEST.EXPECTED。按实际项目的单元、子程序及参数名复核，在对应环境导入、执行并归档报告。脚本不自动加载工程或测量覆盖率。
+3. 第二条命令生成对应的 `.ut.cpp` 和 `.tst`。未确认项保持 GTest 跳过和 VectorCAST 注释；`.ut.c` 仍是 Unity 草稿。自动绑定只支持简单函数名、按值整数参数及整数返回值（假设项目 int 为 32 位，或显式 8/16/32 位定宽类型）。字节指针、整数成员结构体、全局状态和有序依赖可改用[场景夹具生成器](references/ut-evidence-and-fixtures.md)。浮点和复杂结构需专用夹具。C 头文件需提供正确的 C++ 链接声明。
+4. 静态依赖仅在复核过的单函数快照中隔离，不要直接去掉生产文件的 `static`。需要验证行为断言时，按[定点变异](references/ut-evidence-and-fixtures.md#定点变异)运行 `ut_mutation.py`，将未检出的变异回溯至用例输入和断言。
+5. 需要验证实际路径时，`trace` 可填 `{"reset":"trace_reset","read":"trace_edges"}`。由测试工程提供复位函数和返回以短横线连接的实测边号的 `const char* trace_edges()`，被测函数实际分支须有对应插桩。用 GoogleTest 编译运行并传 `--gtest_output=xml:results.xml`。核对 `path_id`、`expected_edges` 和 `observed_edges`。未设置 trace 时仅报告实际执行的行为断言，不推断路径覆盖。
+6. VectorCAST 脚本把路径写入 TEST.NOTES，参数和返回值写入 TEST.VALUE 和 TEST.EXPECTED。按实际项目的单元、子程序及参数名复核，在对应环境导入、执行并归档报告。脚本不自动加载工程或测量覆盖率。
 
 ### 2. 生成全部产物（包含 DD 和 UT）
 
@@ -200,13 +201,13 @@ AI 按[时序集成测试模式](references/integration-test-design.md)撰写所
 python code2flowchart/scripts/ut_spec.py code2flowchart/examples/eng_aging_start.ut.cpp.in code2flowchart/examples/eng_aging_start.tst -o UT-spec.xlsx
 ```
 
-实际项目用带头的 GTest 源、VectorCAST 脚本和同一构建的 XML：
+实际项目在编译前准备输入清单，再运行明确指定的可信主机测试并导出。参见[构建证据与导出](references/ut-evidence-and-fixtures.md#构建证据与导出)。
 
 ```powershell
-python code2flowchart/scripts/ut_spec.py output/clamp_value/clamp_value.ut.cpp output/clamp_value/clamp_value.tst --junit results.xml -o UT-spec.csv
+python code2flowchart/scripts/ut_spec.py output/clamp_value/clamp_value.ut.cpp output/clamp_value/clamp_value.tst --junit results.xml --manifest test-manifest.json -o UT-spec.csv
 ```
 
-可只给一种框架。不带 `--junit` 只提取设计，结果为 NE。`.csv`（UTF-8 BOM）和 `.json` 只需 Python 3.10+。
+可只给一种框架。旧 XML 不带清单时不再认证 PASS。新增实际结果、失败原因、运行批次、版本、路径匹配、调用次数及 Requirement Trace 工作表。不带 `--junit` 只提取设计，结果为 NE。`.csv`（UTF-8 BOM）和 `.json` 只需 Python 3.10+。
 `.xlsx` 需可调用的 Node.js 和项目或 Codex 桌面环境中的 `@oai/artifact-tool`，按 Function ID 分表并回读校验。
 也可把 JSON 交给 `node code2flowchart/scripts/ut_spec_xlsx.mjs UT-spec.json UT-spec.xlsx previews` 输出预览。
 

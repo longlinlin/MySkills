@@ -218,6 +218,7 @@ def generate_gtest_cpp(analysis: dict, project_prefix: str = "") -> str:
         "// 跳过用例不能计入执行通过率或覆盖率。",
         "",
         '#include <gtest/gtest.h>',
+        '#include <string>',
         "",
     ]
 
@@ -275,8 +276,10 @@ def generate_gtest_cpp(analysis: dict, project_prefix: str = "") -> str:
                 if trace:
                     lines.append(f"    {trace['reset']}();")
                 lines.append(f"    const auto result = {name}({arguments});")
+                lines.append('    RecordProperty("actual_result", std::to_string(result));')
                 lines.append(f"    EXPECT_EQ({path['expected']}, result);")
                 if trace:
+                    lines.append('    RecordProperty("trace_required", "1");')
                     lines.append(f'    const char* observed = {trace["read"]}();')
                     lines.append("    ASSERT_NE(nullptr, observed);")
                     lines.append('    RecordProperty("observed_edges", observed);')
